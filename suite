@@ -746,7 +746,11 @@ install_tool() {
 		fi
 		# The mandatory core is verified unless the manifest lists it as a
 		# selectable member (assetlist); selected members are always verified.
+		# A package can also be a bundle with no tool-named binary
+		# (report-plugins): then its member commands are the whole set.
 		if members_include_core "$tool"; then
+			expected=("${MEMBER_LIST[@]}")
+		elif [ "${#MEMBER_LIST[@]}" -gt 0 ] && ! archive_member "$top_path" "$tool" >/dev/null; then
 			expected=("${MEMBER_LIST[@]}")
 		else
 			expected=("$tool" "${MEMBER_LIST[@]}")
