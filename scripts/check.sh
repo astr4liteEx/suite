@@ -11,7 +11,7 @@ fail() {
 
 echo "== required files"
 for file in LICENSE README.md AGENTS.md versions.env manifest.tsv suite \
-	tests/run.sh scripts/check.sh scripts/check-workflows.py \
+	tests/run.sh tests/e2e-release.sh scripts/check.sh scripts/check-workflows.py \
 	docs/workflows.md docs/workflows/first-report.md \
 	docs/workflows/scan-to-report.md docs/workflows/knowledge-sources.md \
 	docs/workflows/write-checks-plugins.md; do
@@ -54,12 +54,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I scripts/check-workflows.py
 
 if command -v shellcheck >/dev/null 2>&1; then
 	echo "== shellcheck"
-	shellcheck suite tests/run.sh scripts/check.sh
+	shellcheck suite tests/run.sh tests/e2e-release.sh scripts/check.sh
 else
 	echo "== shellcheck (not installed, skipped)"
 fi
 
 echo "== tests"
 bash tests/run.sh
+
+echo "== end-to-end release tests"
+bash tests/e2e-release.sh
 
 echo "all checks passed"
