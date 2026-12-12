@@ -1,166 +1,161 @@
+<div align="center">
+
 # suite
 
-One front door for the rebuilt tool suite: a pinned manifest and a small shell
-installer that fetches the released Linux archives, verifies their checksums,
-and delegates installation to each archive's own `install.sh`.
+**One pinned front door for the suite's Linux releases**
 
-`suite` is not a second package format. There is no package database, cache,
-service, telemetry or `latest` lookup. One suite release pins one set of tool
-versions, and the archives and `SHA256SUMS` come from each tool's own GitHub
-release.
+[![CI](https://img.shields.io/badge/CI-workflow%20defined-informational)](.github/workflows/ci.yml)
+![Bash 4.2+](https://img.shields.io/badge/bash-4.2%2B-4EAA25?logo=gnu-bash&logoColor=white)
+![Linux amd64/arm64](https://img.shields.io/badge/platform-linux%20amd64%20%7C%20arm64-lightgrey)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-Linux only: `amd64` and `arm64`. Bash 4.2 or later is required.
+[Overview](#overview) • [Install](#install) • [Quick start](#quick-start) • [Commands](#commands) • [Records](#records) • [Extensions](#extensions) • [Settings](#settings) • [Exit codes](#exit-codes) • [Recipes](#recipes) • [Development](#development) • [License](#license)
 
-## Components
+</div>
 
-| Command | Repository | What it does |
-| --- | --- | --- |
-| `report` | `report` | Small report engine for penetration-testing deliverables. |
-| `report-plugins` | `report-plugins` | Stock report plugins: lint, spelling, style and secret checks, redaction, screenshots, Markdown render and setup. |
-| `scanparse` | `scanparse` | Reads Nessus and nmap scans and emits JSON Lines records; ships five starter commands. |
-| `prosecheck` | `prosecheck` | Offline review for writing: Markdown lint, spelling, grammar, house style and secrets. |
-| `knowledgebase` | `knowledgebase` | Typed local knowledge base in one binary and one SQLite database. |
-| `assetlist` | `assetlist` | Keeps a project's assets, services and evidence in one local JSON Lines file. |
-| `assetcheck` | `assetcheck` | Checks component inventory records for outdated, unsupported or vulnerable software. |
-| `report-tui` | `report-tui` | Terminal interface for browsing and editing report content. |
-| `sources` | `sources` | Local source and fact platform for inventory questions with provenance. |
+## Overview
 
-`chainkit` is a shared Go library, not a command. It has no archive and no
-manifest row; it is vendored by the tools at build time and is never installed
-by `suite`.
+`suite` is the proposed v0.1.0 front door for the public tools. It carries one pinned manifest and a small shell installer. A suite release pins one set of tool versions, fetches each released Linux archive, verifies it against the release `SHA256SUMS` and delegates to the archive's own `install.sh`.
 
-The private adapters (`kb-server`, `kb-netdb`, `sources-gateway`) and the
-private `agent-kit` are excluded from this repository, from the manifest, from
-the default set and from every command. They are not a hidden option: adding a
-private tool needs its own token and download design.
+The repository has no remote and no published release. Install the command from a checkout or from an archive you build locally. The suite is not a second package format: it has no package database, cache service, telemetry or `latest` lookup.
+
+- **One pin per release.** One suite release names one version of each public tool; the manifest and `versions.env` are the only source of versions.
+- **Checksums first.** Every archive must match a release-level `SHA256SUMS` entry before extraction, and unsafe tar members are refused.
+- **No root and no `PATH` edits.** The suite never uses `sudo`, never edits a shell profile and writes only the chosen bin directory and its state file.
+- **Public tools only.** The nine public tools are in the manifest. The private adapters and agent-kit are not.
 
 ## Install
 
-From a checked-out or extracted suite archive, install the command and its
-pinned data, then install the tools. The archive installer writes the command
-to `<bin>/suite` and `versions.env`/`manifest.tsv` to `<bin>/.suite`:
+The proposed v0.1.0 command installs from a checkout or an extracted archive. This repository has no remote and no published release, so there is no published `suite` command to download.
+
+From a checkout, the command and pins stay together:
 
 ```sh
-sh install.sh --prefix "$HOME/.local"
-suite install
+./suite --version
+./suite list
 ```
 
-From a checkout, `./suite install` installs all nine public commands into
-`~/.local/bin` directly:
+To make a local release archive, build it and install the command from the extracted directory:
 
 ```sh
-./suite install
+scripts/release.sh --output dist
+tar xzf dist/suite_0.1.0_linux_amd64.tar.gz -C /tmp
+sh /tmp/suite_0.1.0_linux_amd64/install.sh --prefix "$HOME/.local"
 ```
 
-Choose another root or an exact directory:
+The installer writes `suite` to `<prefix>/bin` and the pins to `<prefix>/bin/.suite`. It never edits `PATH`, uses `sudo` or downloads during installation. Installing the tools themselves needs all nine pinned releases to exist; until then the command reports which archive is missing.
+
+The full install reference is in [docs/install.md](docs/install.md).
+
+## Quick start
+
+From a checkout, print the version, list the manifest and check the host:
 
 ```sh
-./suite install --prefix "$HOME/.local"
-./suite install --bin-dir "$HOME/bin"
+./suite --version
+./suite list
+./suite doctor
 ```
 
-Install only some tools, choose optional members, or preview without writing:
-
-```sh
-./suite install report prosecheck
-./suite install report-plugins --plugins report-check,report-style
-./suite install assetlist --assetlist-binaries assetlist-tui
-./suite install knowledgebase --no-knowledgebase-stats
-./suite install --dry-run
-```
-
-Offline installs use a flat local release set and a combined `SHA256SUMS`:
-
-```sh
-./suite install --from /path/to/release-set
-```
-
-`suite` never edits `PATH` or shell startup files and never uses `sudo`. If the
-target directory is not on `PATH`, `install` prints one note; add it yourself.
+`list` is read-only and prints one tab-separated row per public tool. `doctor` checks the platform, required commands, pins, state and `PATH`, and exits 1 until the pinned tools are in place.
 
 ## Commands
 
+| Command | Reads | Does |
+| --- | --- | --- |
+| `suite install [tool...]` | `versions.env`, `manifest.tsv`, release archives | Installs the selected public tools, or all nine when none are named, after verifying each archive. |
+| `suite update [tool...]` | the running pins, `.suite-state.tsv` | Considers installed public tools and installs a differing pinned version. It never adds a missing tool. |
+| `suite list` | `manifest.tsv`, `.suite-state.tsv` | Prints tool, pinned version, installed version or `-`, status and installed files. |
+| `suite doctor` | platform, pins, state, installed files | Checks the host and installation, then exits 0 when healthy and 1 when it finds a problem. |
+| `suite --version` | `versions.env` | Prints the suite version. |
+| `suite --help` | the command | Prints usage. |
+
+Tool and install options: `--bin-dir DIR`, `--prefix DIR`, `--from DIR`, `--base-url URL`, `--force`, `--dry-run`. Selection options: `--plugins LIST` for report-plugins, `--assetlist-binaries LIST` for assetlist, and `--knowledgebase-stats`/`--no-knowledgebase-stats` for knowledgebase.
+
+## Records
+
+`suite` emits no JSON records. Its state is tab-separated text: the pins in `versions.env` and `manifest.tsv`, and the per-bin-directory record in `.suite-state.tsv`:
+
 ```text
-suite install [tool...] [options]
-suite update [tool...] [options]
-suite list [options]
-suite doctor [options]
-suite --version
-suite --help
+tool	version	archive_sha256	suite_version	files
+report	0.3.0	<64 lowercase hex>	0.1.0	report=<64 lowercase hex>
 ```
 
-- `install` installs the selected tools, or all nine public tools when none are
-  named. A current, intact installation is skipped unless `--force`.
-- `update` reads the pins in the running checkout and considers installed
-  public tools. A not-installed tool is `skipped (not installed)` and is not
-  added. It never edits `versions.env`, `manifest.tsv` or git.
-- `list` is read-only and prints one tab-separated row per manifest tool: tool,
-  pinned version, installed version or `-`, status and installed files. Status
-  is `installed`, `up-to-date`, `outdated`, `damaged`, `missing` or `private`.
-- `doctor` checks the platform, required commands, manifest, checksum pins,
-  state, installed files and hashes, bin-directory writability and `PATH`. It
-  exits 0 when healthy and 1 when it finds a problem, warns once that the
-  archive `install.sh` is trusted release code, and repairs nothing.
+- `tool` is the command and the manifest name.
+- `version` is the pinned numeric version, with no leading `v`.
+- `archive_sha256` is the archive digest the suite verified.
+- `files` is a comma-separated `basename=sha256` list of installed executables.
 
-Tool and install options: `--bin-dir DIR`, `--prefix DIR`, `--from DIR`,
-`--base-url URL`, `--force`, `--dry-run`, `--version`, `--help`.
+State is per bin directory and never global. There is no cache or package database.
 
-Selection options (the tool must be selected): `--plugins LIST` for
-`report-plugins`, `--assetlist-binaries LIST` for `assetlist`, and
-`--knowledgebase-stats`/`--no-knowledgebase-stats` for `knowledgebase`.
+## Extensions
 
-The default root is `${PREFIX:-$HOME/.local}`, so the default bin directory is
-`${PREFIX:-$HOME/.local}/bin`. The state file is
-`<bin-dir>/.suite-state.tsv`; there is no global state.
+`suite` has no extension mechanism. Tool-specific optional members are selected at install time with flags such as `--plugins`, `--assetlist-binaries` and `--knowledgebase-stats`. The default set is the nine public tools; private tools are never selected.
 
-## Documentation
+## Settings
 
-- [Install](docs/install.md): requirements, `--prefix`/`--bin-dir`, the
-  installed layout, `--from`, update, state, uninstall, `PATH` and no-sudo
-  notes.
-- [Release](docs/release.md): suite tag and version, reproducible archives,
-  `SHA256SUMS`, install from an archive and the release checklist.
-- [Security](docs/security.md): HTTPS, mandatory checksums, optional pins,
-  trusted installers, tar refusals, write scope and vulnerability reporting.
-- [Troubleshooting](docs/troubleshooting.md): exit codes and stages, missing
-  dependencies, checksum mismatch, unsafe archives, unsupported platforms,
-  damaged state, and scanparse/knowledgebase specifics.
+The pins are the settings. A full `versions.env` for the proposed v0.1.0 release:
 
-## Workflows
+```sh
+# suite pins; numeric versions, no leading v
+SUITE_VERSION=0.1.0
+REPORT_VERSION=0.3.0
+REPORT_PLUGINS_VERSION=0.2.0
+SCANPARSE_VERSION=0.2.0
+PROSECHECK_VERSION=0.2.0
+KNOWLEDGEBASE_VERSION=0.2.0
+ASSETLIST_VERSION=0.1.0
+ASSETCHECK_VERSION=0.1.0
+REPORT_TUI_VERSION=0.3.0
+SOURCES_VERSION=0.1.0
+```
 
-The [workflow index](docs/workflows.md) has invented, offline examples that
-link each tool's own documentation:
+`manifest.tsv` maps each version key to its repository, archive prefix, installer mode, members and visibility. The flags `--bin-dir` and `--prefix` choose where the command writes; `--from` and `--base-url` choose a local or remote release set. The suite writes no other settings and reads no user config file.
 
-- [First report and TUI](docs/workflows/first-report.md): create, validate and
-  render a small report, then open it in report-tui.
-- [Scan to assets to report](docs/workflows/scan-to-report.md): read an
-  invented nmap export into assetlist, assess it with assetcheck and write a
-  report finding.
-- [Knowledge and sources](docs/workflows/knowledge-sources.md): author a
-  knowledge type and entry, match a scanner record, and answer a query from a
-  source pack, match and fact.
-- [Writing checks and plugins](docs/workflows/write-checks-plugins.md): add a
-  prosecheck house-style rule and a small report filter plugin.
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success, including a no-op update or a read-only pass |
+| 1 | Runtime or data failure: download, checksum, extraction, installer, verification, state, platform or an unhealthy doctor |
+| 2 | Usage error: unknown command, option or tool, bad combination, invalid selection or a missing value |
+| 3 | Security refusal: non-HTTPS URL, unsafe or mismatched archive, archive-version mismatch or a symlink escape |
+
+Failures print as `suite: <command>: <tool>: <stage>: <message>`. The stages are listed in [docs/troubleshooting.md](docs/troubleshooting.md).
+
+## Recipes
+
+**Read the pins before an install.**
+
+```sh
+./suite --version
+./suite list
+```
+
+**Check a host without writing anything.**
+
+```sh
+./suite doctor
+```
+
+**Build both Linux archives and their checksums.**
+
+```sh
+scripts/release.sh --output dist
+(cd dist && sha256sum -c SHA256SUMS)
+```
+
+The release steps, including the archive layout and the checklist, are in [docs/release.md](docs/release.md). Security guarantees are in [docs/security.md](docs/security.md).
 
 ## Development
 
-The repository check runs ShellCheck, the offline test suite (fake archives
-and a combined `SHA256SUMS`, never the network), the release-path test and a
-docs-link check:
+The repository check runs ShellCheck, the offline test suite (fake archives and a combined `SHA256SUMS`, never the network), the release-path test and a documentation-link check:
 
 ```sh
 scripts/check.sh
 ```
 
-Build the release archives with:
-
-```sh
-scripts/release.sh --output dist
-```
-
-The tests never download, install outside their temporary directories, scan,
-or require a released tag. The CI and release workflows are dormant until the
-repository has a remote.
+The workflow definitions are in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. The tests never download anything, install outside their temporary directories, scan or require a released tag. The workflow index with invented, offline examples is [docs/workflows.md](docs/workflows.md).
 
 ## License
 
