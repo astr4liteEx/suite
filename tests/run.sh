@@ -87,20 +87,25 @@ if [ -n "${FAKE_INSTALLER_LOG:-}" ]; then
 	printf '%s :: %s\n' "$PWD" "$orig" >>"$FAKE_INSTALLER_LOG"
 fi
 mkdir -p "$bin"
+core=
+[ -f ./.fake-core ] && core=$(cat ./.fake-core)
 for f in ./* ./bin/*; do
 	[ -f "$f" ] || continue
 	name=${f##*/}
 	case $name in install.sh | README.md | LICENSE | SHA256SUMS) continue ;; esac
 	[ -x "$f" ] || continue
 	if [ -n "$selected" ]; then
-		case " $selected " in *" $name "*) ;; *) continue ;; esac
+		case " $selected " in
+		*" $name "*) ;;
+		*) [ "$name" = "$core" ] || continue ;;
+		esac
 	fi
 	install -m 0755 "$f" "$bin/$name"
 done
 EOF
 
 # The nine tool names and versions come from the manifest the suite ships.
-while IFS=$'\t' read -r tool _ key prefix _ _ members _ _ _; do
+while IFS='|' read -r tool _repo key prefix _mode _shell members _public _sha_a _sha_b; do
 	[ "$tool" = tool ] && continue
 	version=$(pin "$key")
 	[ -n "$version" ] || fail "no pin for $key"
@@ -113,8 +118,10 @@ while IFS=$'\t' read -r tool _ key prefix _ _ members _ _ _; do
 
 	case $tool in
 	report-plugins)
-		IFS=',' read -r -a names <<<"$members"
+		IFS=',' read -r -a plugin_names <<<"$members"
+		names=(report-plugins "${plugin_names[@]}")
 		place=$stage
+		printf '%s\n' report-plugins >"$stage/.fake-core"
 		;;
 	*)
 		names=("$tool")
@@ -132,25 +139,29 @@ while IFS=$'\t' read -r tool _ key prefix _ _ members _ _ _; do
 	for name in "${names[@]}"; do
 		make_exec "$place/$name" "$tool $name fixture $version"
 	done
-	# scanparse archives also carry starter extension scripts; the suite's
-	# manifest members are empty, so stage-prefix must copy only the core tool.
+	# scanparse archives also carry all five starter commands; the manifest
+	# members are empty, so the suite must copy every staged executable.
 	if [ "$tool" = scanparse ]; then
 		make_exec "$stage/bin/scanparse-filter" "scanparse filter extension $version"
+		make_exec "$stage/bin/scanparse-scope" "scanparse scope extension $version"
+		make_exec "$stage/bin/scanparse-search" "scanparse search extension $version"
+		make_exec "$stage/bin/scanparse-services" "scanparse services extension $version"
 	fi
 	if [ "$tool" = knowledgebase ]; then
 		make_exec "$stage/bin/knowledgebase-stats" "knowledgebase stats fixture $version"
 	fi
 
 	tar -czf "$rel/$top.tar.gz" -C "$build" "$top"
-done <"$here/manifest.tsv"
+done < <(tail -n +2 "$here/manifest.tsv" | tr '\t' '|')
 refresh_sums "$rel"
 
 # Expected installed names for a full install (the nine pinned tools).
 all_names=(
 	report
+	report-plugins
 	report-check report-lint report-plugins-setup report-redact
 	report-render-md report-screenshot report-secrets report-spag report-style
-	scanparse
+	scanparse scanparse-filter scanparse-scope scanparse-search scanparse-services
 	prosecheck
 	knowledgebase knowledgebase-stats
 	assetlist assetlist-tui
@@ -191,8 +202,10 @@ pass "list reports every installed tool up-to-date"
 
 bin_one=$tmp/bin-one
 run install scanparse --from "$rel" --bin-dir "$bin_one" >"$tmp/out-one" 2>&1 || fail "install scanparse failed"
-[ -x "$bin_one/scanparse" ] || fail "scanparse was not installed"
-[ ! -e "$bin_one/scanparse-filter" ] || fail "stage-prefix copied an unselected extension"
+for name in scanparse scanparse-filter scanparse-scope scanparse-search scanparse-services; do
+	[ -x "$bin_one/$name" ] || fail "stage-prefix did not copy $name"
+done
+grep -q 'scanparse-services=' "$bin_one/.suite-state.tsv" || fail "state does not record the staged extensions"
 [ "$(wc -l <"$bin_one/.suite-state.tsv")" -eq 2 ] || fail "single-tool state is wrong"
 out=$(run list --bin-dir "$bin_one")
 printf '%s\n' "$out" | awk -F'\t' '$1 == "scanparse" && $4 == "up-to-date" { found = 1 } END { exit !found }' ||
@@ -433,5 +446,183 @@ set -e
 [ "$rc" -eq 2 ] || fail "invalid install_mode exited $rc"
 grep -q 'manifest' "$tmp/bad-manifest.out" || fail "invalid install_mode did not name the manifest stage"
 pass "--version, --help and manifest validation work"
+
+
+# --- update: skip, outdated, force and no network --------------------------
+
+upd_version=0.4.0
+rel_upd=$tmp/rel-upd
+mkdir -p "$rel_upd"
+upd_top=report_${upd_version}_linux_${ARCH}
+upd_stage=$build/$upd_top
+mkdir -p "$upd_stage"
+install -m 644 "$fake_installer" "$upd_stage/install.sh"
+make_exec "$upd_stage/report" "report updated fixture $upd_version"
+tar -czf "$rel_upd/$upd_top.tar.gz" -C "$build" "$upd_top"
+refresh_sums "$rel_upd"
+
+upd_repo=$tmp/upd-repo
+mkdir -p "$upd_repo"
+cp "$suite" "$here/versions.env" "$here/manifest.tsv" "$upd_repo/"
+sed -i "s/^REPORT_VERSION=.*/REPORT_VERSION=$upd_version/" "$upd_repo/versions.env"
+chmod 755 "$upd_repo/suite"
+
+bin_upd=$tmp/bin-upd
+run install report --from "$rel" --bin-dir "$bin_upd" >/dev/null 2>&1 || fail "update baseline install failed"
+out=$("$upd_repo/suite" list --bin-dir "$bin_upd")
+printf '%s\n' "$out" | awk -F'\t' '$1 == "report" && $4 == "outdated" { found = 1 } END { exit !found }' ||
+	fail "a newer pin did not report the installed tool as outdated"
+
+"$upd_repo/suite" update report --from "$rel_upd" --bin-dir "$bin_upd" >"$tmp/upd.out" 2>&1 ||
+	fail "update to the newer pin failed"
+grep -q '^suite: installed report 0.4.0 ' "$tmp/upd.out" || fail "update did not install the newer pin"
+grep -q 'report updated fixture 0.4.0' "$bin_upd/report" || fail "update did not replace the file"
+[ "$(awk -F'\t' '$1 == "report" { print $2 }' "$bin_upd/.suite-state.tsv")" = "$upd_version" ] ||
+	fail "update did not record the new version"
+
+curl_log=$tmp/curl.log
+rm -f "$curl_log"
+CURL_LOG=$curl_log PATH="$shim:$PATH" "$upd_repo/suite" update report --bin-dir "$bin_upd" >"$tmp/upd-up.out" 2>&1 ||
+	fail "up-to-date update failed"
+grep -q 'up-to-date' "$tmp/upd-up.out" || fail "a current pin was not reported up-to-date"
+[ ! -e "$curl_log" ] || fail "an up-to-date update called curl"
+
+"$upd_repo/suite" update report --force --from "$rel_upd" --bin-dir "$bin_upd" >"$tmp/upd-force.out" 2>&1 ||
+	fail "update --force failed"
+grep -q '^suite: installed report ' "$tmp/upd-force.out" || fail "update --force did not reinstall"
+
+out=$("$upd_repo/suite" update prosecheck --bin-dir "$bin_upd")
+grep -q 'suite: prosecheck skipped (not installed)' <<<"$out" || fail "update did not skip a not-installed tool"
+out=$("$upd_repo/suite" update --bin-dir "$bin_upd")
+[ "$(grep -c 'skipped (not installed)' <<<"$out")" -eq 8 ] || fail "update with no names did not skip the eight uninstalled tools"
+grep -q '^suite: report 0.4.0 up-to-date' <<<"$out" || fail "update did not report report up-to-date"
+
+CURL_LOG=$curl_log PATH="$shim:$PATH" "$upd_repo/suite" update --bin-dir "$tmp/bin-upd-empty" >"$tmp/upd-empty.out" 2>&1 ||
+	fail "update with nothing installed failed"
+[ "$(grep -c 'skipped (not installed)' "$tmp/upd-empty.out")" -eq 9 ] ||
+	fail "update with nothing installed did not skip all nine tools"
+[ ! -e "$curl_log" ] || fail "update with nothing installed called curl"
+
+CURL_LOG=$curl_log PATH="$shim:$PATH" "$suite" update --bin-dir "$bin_all" >"$tmp/upd-all.out" 2>&1 ||
+	fail "update with all tools current failed"
+[ "$(grep -c 'up-to-date' "$tmp/upd-all.out")" -eq 9 ] || fail "update did not report nine up-to-date tools"
+[ ! -e "$curl_log" ] || fail "a no-op update called curl"
+pass "update installs only outdated or forced tools and skips the rest without network"
+
+# --- selection flags -------------------------------------------------------
+
+bin_plugins=$tmp/bin-plugins
+FAKE_INSTALLER_LOG=$tmp/log-plugins run install report-plugins --plugins report-check,report-style \
+	--from "$rel" --bin-dir "$bin_plugins" >"$tmp/out-plugins" 2>&1 || fail "plugin selection install failed"
+for name in report-plugins report-check report-style; do
+	[ -x "$bin_plugins/$name" ] || fail "selected plugin file missing: $name"
+done
+[ ! -e "$bin_plugins/report-lint" ] || fail "an unselected plugin was installed"
+grep -q 'report-check report-style' "$tmp/log-plugins" || fail "plugin selection was not passed to the installer"
+grep -q 'report-lint=' "$bin_plugins/.suite-state.tsv" && fail "state records an unselected plugin"
+grep -q 'report-plugins=' "$bin_plugins/.suite-state.tsv" || fail "state does not record the plugin core"
+
+bin_asset=$tmp/bin-asset
+run install assetlist --assetlist-binaries assetlist-tui --from "$rel" --bin-dir "$bin_asset" \
+	>"$tmp/out-asset" 2>&1 || fail "assetlist selection install failed"
+[ -x "$bin_asset/assetlist-tui" ] || fail "assetlist-tui was not installed"
+[ ! -e "$bin_asset/assetlist" ] || fail "assetlist core was installed despite the selection"
+
+bin_kboff=$tmp/bin-kboff
+run install knowledgebase --no-knowledgebase-stats --from "$rel" --bin-dir "$bin_kboff" \
+	>"$tmp/out-kboff" 2>&1 || fail "knowledgebase without stats failed"
+[ -x "$bin_kboff/knowledgebase" ] || fail "knowledgebase core missing with stats off"
+[ ! -e "$bin_kboff/knowledgebase-stats" ] || fail "knowledgebase-stats was installed with stats off"
+
+bin_kbkeep=$tmp/bin-kbkeep
+run install knowledgebase --from "$rel" --bin-dir "$bin_kbkeep" >/dev/null 2>&1 ||
+	fail "knowledgebase stats baseline failed"
+before=$(sha256sum -- "$bin_kbkeep/knowledgebase-stats" | awk '{print $1}')
+run update knowledgebase --force --no-knowledgebase-stats --from "$rel" --bin-dir "$bin_kbkeep" \
+	>"$tmp/out-kbkeep" 2>&1 || fail "knowledgebase update without stats failed"
+after=$(sha256sum -- "$bin_kbkeep/knowledgebase-stats" | awk '{print $1}')
+[ "$before" = "$after" ] || fail "an unselected stats file was modified"
+[ -x "$bin_kbkeep/knowledgebase-stats" ] || fail "an unselected stats file was deleted"
+grep -q 'knowledgebase-stats=' "$bin_kbkeep/.suite-state.tsv" && fail "state still claims the unselected stats file"
+grep -q 'knowledgebase=' "$bin_kbkeep/.suite-state.tsv" || fail "state lost the knowledgebase core"
+
+expect_fail 2 install report --plugins report-check --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install report-plugins --plugins nope --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install report-plugins --plugins report-check,report-check --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install report-plugins --plugins= --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install report --assetlist-binaries assetlist --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install assetlist --assetlist-binaries nope --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 install report --no-knowledgebase-stats --from "$rel" --bin-dir "$tmp/x"
+expect_fail 2 list --plugins report-check
+pass "selection flags install only the chosen members and reject bad usage"
+
+# --- doctor ----------------------------------------------------------------
+
+rm -f "$curl_log"
+CURL_LOG=$curl_log PATH="$shim:$PATH" "$suite" doctor --bin-dir "$bin_all" >"$tmp/doctor-ok.out" 2>&1 ||
+	fail "doctor reported an installed set as unhealthy"
+grep -q '^suite: doctor: healthy' "$tmp/doctor-ok.out" || fail "doctor has no healthy line"
+[ "$(grep -c 'warn trust:' "$tmp/doctor-ok.out")" -eq 1 ] || fail "doctor did not print the trust warning once"
+grep -q '^warn PATH: ' "$tmp/doctor-ok.out" || fail "doctor did not warn about PATH"
+[ ! -e "$curl_log" ] || fail "doctor called curl"
+
+bin_doc=$tmp/bin-doctor
+cp -a "$bin_all" "$bin_doc"
+rm "$bin_doc/report"
+expect_fail 1 doctor --bin-dir "$bin_doc"
+grep -q 'FAIL: files: report' "$out_file" || fail "doctor did not report the missing installed file"
+
+bin_docstate=$tmp/bin-doctor-state
+run install report --from "$rel" --bin-dir "$bin_docstate" >/dev/null 2>&1 || fail "doctor state baseline failed"
+printf 'broken\n' >"$bin_docstate/.suite-state.tsv"
+expect_fail 1 doctor --bin-dir "$bin_docstate"
+grep -q 'FAIL: state:' "$out_file" || fail "doctor did not report damaged state"
+
+bad_doctor_repo=$tmp/bad-doctor-repo
+mkdir -p "$bad_doctor_repo"
+cp "$suite" "$here/versions.env" "$here/manifest.tsv" "$bad_doctor_repo/"
+printf 'junk\n' >"$bad_doctor_repo/versions.env"
+chmod 755 "$bad_doctor_repo/suite"
+set +e
+"$bad_doctor_repo/suite" doctor --bin-dir "$tmp/x" >"$tmp/doctor-badmanifest.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "doctor with a broken manifest exited $rc"
+grep -q 'FAIL: manifest' "$tmp/doctor-badmanifest.out" || fail "doctor did not name the manifest failure"
+pass "doctor is healthy for a valid set and exits 1 with specific failures"
+
+# --- private manifest rows -------------------------------------------------
+
+priv_repo=$tmp/priv-repo
+mkdir -p "$priv_repo"
+cp "$suite" "$here/versions.env" "$here/manifest.tsv" "$priv_repo/"
+printf 'PRIVATE_VERSION=0.1.0\n' >>"$priv_repo/versions.env"
+printf 'kb-server\tkb-server\tPRIVATE_VERSION\tkb-server\tbin-dir\tbash\t\t0\t\t\n' >>"$priv_repo/manifest.tsv"
+chmod 755 "$priv_repo/suite"
+
+out=$("$priv_repo/suite" list --bin-dir "$tmp/bin-priv")
+[ "$(printf '%s\n' "$out" | wc -l)" -eq 10 ] || fail "private row was not listed"
+printf '%s\n' "$out" | awk -F'\t' '$1 == "kb-server" && $4 == "private" { found = 1 } END { exit !found }' ||
+	fail "private row was not reported as private"
+
+rm -f "$curl_log"
+CURL_LOG=$curl_log PATH="$shim:$PATH" "$priv_repo/suite" install --dry-run --from "$rel" \
+	--bin-dir "$tmp/bin-priv-dry" >"$tmp/priv-dry.out" 2>&1 || fail "private-aware dry-run failed"
+[ "$(grep -c '^suite: dry-run' "$tmp/priv-dry.out")" -eq 9 ] || fail "default set did not stay at nine public tools"
+grep -q 'kb-server' "$tmp/priv-dry.out" && fail "a private tool appeared in the default set"
+[ ! -e "$curl_log" ] || fail "private dry-run called curl"
+
+set +e
+"$priv_repo/suite" install kb-server --from "$rel" --bin-dir "$tmp/bin-priv" >"$tmp/priv-install.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "private install exited $rc"
+grep -q 'private tool is not installable' "$tmp/priv-install.out" || fail "private install did not refuse the tool"
+set +e
+"$priv_repo/suite" update kb-server --from "$rel" --bin-dir "$tmp/bin-priv" >"$tmp/priv-update.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "private update exited $rc"
+pass "private manifest rows are listed but never selected, installed or updated"
 
 printf '%d suite tests passed\n' "$tests"

@@ -17,7 +17,7 @@ Linux only: `amd64` and `arm64`. Bash 4.2 or later is required.
 | --- | --- | --- |
 | `report` | `report` | Small report engine for penetration-testing deliverables. |
 | `report-plugins` | `report-plugins` | Stock report plugins: lint, spelling, style and secret checks, redaction, screenshots, Markdown render and setup. |
-| `scanparse` | `scanparse` | Reads Nessus and nmap scans and emits JSON Lines records. |
+| `scanparse` | `scanparse` | Reads Nessus and nmap scans and emits JSON Lines records; ships five starter commands. |
 | `prosecheck` | `prosecheck` | Offline review for writing: Markdown lint, spelling, grammar, house style and secrets. |
 | `knowledgebase` | `knowledgebase` | Typed local knowledge base in one binary and one SQLite database. |
 | `assetlist` | `assetlist` | Keeps a project's assets, services and evidence in one local JSON Lines file. |
@@ -50,10 +50,13 @@ Choose another root or an exact directory:
 ./suite install --bin-dir "$HOME/bin"
 ```
 
-Install only some tools, or preview without writing anything:
+Install only some tools, choose optional members, or preview without writing:
 
 ```sh
 ./suite install report prosecheck
+./suite install report-plugins --plugins report-check,report-style
+./suite install assetlist --assetlist-binaries assetlist-tui
+./suite install knowledgebase --no-knowledgebase-stats
 ./suite install --dry-run
 ```
 
@@ -63,33 +66,56 @@ Offline installs use a flat local release set and a combined `SHA256SUMS`:
 ./suite install --from /path/to/release-set
 ```
 
-`suite` never edits `PATH` or shell startup files. If the target directory is
-not on `PATH`, `install` prints one note; add it yourself.
-
-Requirement: `~/.local/bin` on `PATH` for the commands to run by name.
+`suite` never edits `PATH` or shell startup files and never uses `sudo`. If the
+target directory is not on `PATH`, `install` prints one note; add it yourself.
 
 ## Commands
 
 ```text
 suite install [tool...] [options]
+suite update [tool...] [options]
 suite list [options]
+suite doctor [options]
 suite --version
 suite --help
 ```
 
-`list` is read-only and prints one tab-separated row per manifest tool:
-tool, pinned version, installed version or `-`, status and installed files.
-Status is one of `installed`, `up-to-date`, `outdated`, `damaged`, `missing`
-or `private`.
+- `install` installs the selected tools, or all nine public tools when none are
+  named. A current, intact installation is skipped unless `--force`.
+- `update` reads the pins in the running checkout and considers installed
+  public tools. A not-installed tool is `skipped (not installed)` and is not
+  added. It never edits `versions.env`, `manifest.tsv` or git.
+- `list` is read-only and prints one tab-separated row per manifest tool: tool,
+  pinned version, installed version or `-`, status and installed files. Status
+  is `installed`, `up-to-date`, `outdated`, `damaged`, `missing` or `private`.
+- `doctor` checks the platform, required commands, manifest, checksum pins,
+  state, installed files and hashes, bin-directory writability and `PATH`. It
+  exits 0 when healthy and 1 when it finds a problem, warns once that the
+  archive `install.sh` is trusted release code, and repairs nothing.
 
-Install options: `--bin-dir DIR`, `--prefix DIR`, `--from DIR`,
+Tool and install options: `--bin-dir DIR`, `--prefix DIR`, `--from DIR`,
 `--base-url URL`, `--force`, `--dry-run`, `--version`, `--help`.
 
-## Install docs and workflows
+Selection options (the tool must be selected): `--plugins LIST` for
+`report-plugins`, `--assetlist-binaries LIST` for `assetlist`, and
+`--knowledgebase-stats`/`--no-knowledgebase-stats` for `knowledgebase`.
 
-Full install, security, troubleshooting and example-workflow documentation is
-added in step 09.3 of the implementation plan. Until then, `./suite --help`
-and this page are the command reference.
+The default root is `${PREFIX:-$HOME/.local}`, so the default bin directory is
+`${PREFIX:-$HOME/.local}/bin`. The state file is
+`<bin-dir>/.suite-state.tsv`; there is no global state.
+
+## Documentation
+
+- [Install](docs/install.md): requirements, `--prefix`/`--bin-dir`, `--from`,
+  update, state, uninstall, `PATH` and no-sudo notes.
+- [Security](docs/security.md): HTTPS, mandatory checksums, optional pins,
+  trusted installers, tar refusals, write scope and vulnerability reporting.
+- [Troubleshooting](docs/troubleshooting.md): exit codes and stages, missing
+  dependencies, checksum mismatch, unsafe archives, unsupported platforms,
+  damaged state, and scanparse/knowledgebase specifics.
+
+Example workflows are added after the public tool releases; until then these
+pages and `./suite --help` are the command reference.
 
 ## Development
 
