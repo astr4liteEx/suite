@@ -1,0 +1,23 @@
+name: http-header
+title: HTTP security header
+group: Web
+description: A header worth setting, the value to use and why.
+schema_version: 1
+
+fields:
+  - name: header
+    label: Header
+    type: string
+    required: true
+  - name: value
+    label: Value
+    type: string
+    required: true
+  - name: why
+    label: Why
+    type: markdown
+    required: true
+
+checks:
+  inherit: false
+  set: minimal

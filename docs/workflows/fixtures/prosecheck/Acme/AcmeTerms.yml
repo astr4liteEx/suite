@@ -1,0 +1,9 @@
+# Invented house style for the workflow example. Vale reads this folder when
+# prosecheck runs with --style Acme.
+extends: substitution
+message: "Use '%s' instead of '%s'."
+level: warning
+ignorecase: true
+swap:
+  'customer': client
+  'customers': clients

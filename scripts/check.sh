@@ -11,7 +11,10 @@ fail() {
 
 echo "== required files"
 for file in LICENSE README.md AGENTS.md versions.env manifest.tsv suite \
-	tests/run.sh scripts/check.sh; do
+	tests/run.sh scripts/check.sh scripts/check-workflows.py \
+	docs/workflows.md docs/workflows/first-report.md \
+	docs/workflows/scan-to-report.md docs/workflows/knowledge-sources.md \
+	docs/workflows/write-checks-plugins.md; do
 	[ -s "$file" ] || fail "missing or empty $file"
 done
 [ -x suite ] || fail "suite is not executable"
@@ -45,6 +48,9 @@ if problems:
     print("\n".join(problems), file=sys.stderr)
     sys.exit(1)
 PY
+
+echo "== workflow docs and fixtures"
+PYTHONDONTWRITEBYTECODE=1 python3 -I scripts/check-workflows.py
 
 if command -v shellcheck >/dev/null 2>&1; then
 	echo "== shellcheck"
