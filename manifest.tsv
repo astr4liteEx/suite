@@ -1,0 +1,10 @@
+tool	repo	version_key	archive_prefix	install_mode	shell	members	public	sha256_amd64	sha256_arm64
+report	report	REPORT_VERSION	report	bin-dir	bash		1		
+report-plugins	report-plugins	REPORT_PLUGINS_VERSION	report-plugins	bin-dir	bash	report-check,report-lint,report-plugins-setup,report-redact,report-render-md,report-screenshot,report-secrets,report-spag,report-style	1		
+scanparse	scanparse	SCANPARSE_VERSION	scanparse	stage-prefix	sh		1		
+prosecheck	prosecheck	PROSECHECK_VERSION	prosecheck	bin-dir	bash		1		
+knowledgebase	knowledgebase	KNOWLEDGEBASE_VERSION	knowledgebase	stage-prefix	bash	knowledgebase-stats	1		
+assetlist	assetlist	ASSETLIST_VERSION	assetlist	bin-dir	bash	assetlist,assetlist-tui	1		
+assetcheck	assetcheck	ASSETCHECK_VERSION	assetcheck	bin-dir	bash		1		
+report-tui	report-tui	REPORT_TUI_VERSION	report-tui	bin-dir	bash		1		
+sources	sources	SOURCES_VERSION	sources	bin-dir	bash		1		
