@@ -1,0 +1,883 @@
+#!/usr/bin/env bash
+# suite: install the released Linux archives of the public tool suite.
+#
+# This file is the whole command. It validates the pinned manifest, downloads
+# each release archive and SHA256SUMS over HTTPS (or reads a flat --from
+# release set), verifies the checksum, refuses unsafe tar members, extracts
+# into a private temporary directory and delegates to the archive's own
+# install.sh. It writes only the target bin directory and its state file.
+set -euo pipefail
+
+self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+versions_file=$self_dir/versions.env
+manifest_file=$self_dir/manifest.tsv
+default_base=https://github.com/astr4liteEx
+state_header=$'tool\tversion\tarchive_sha256\tsuite_version\tfiles'
+
+cmd=
+tool_names=()
+bin_dir=
+prefix_dir=
+from_dir=
+base_url=
+force=0
+dry_run=0
+show_version=0
+show_help=0
+end_options=0
+
+declare -A VERSIONS=()
+TOOLS=()
+declare -A M_REPO=() M_KEY=() M_PREFIX=() M_MODE=() M_SHELL=() M_MEMBERS=()
+declare -A M_PUBLIC=() M_SHA_AMD64=() M_SHA_ARM64=()
+SELECTED=()
+
+ARCH=
+TARGET=
+STATE_FILE=
+declare -A STATE_LINE=()
+STATE_ORDER=()
+declare -A SUM=()
+tmp_root=
+
+usage() {
+	cat <<'EOF'
+Usage:
+  suite install [tool...] [options]
+  suite list [options]
+  suite --version
+  suite --help
+
+Install options:
+  --bin-dir DIR    directory that receives the commands (exactly this path)
+  --prefix DIR     install root; commands go to DIR/bin
+  --from DIR       read a flat local release set instead of downloading
+  --base-url URL   replace https://github.com/astr4liteEx (HTTPS only)
+  --force          reinstall the pinned version even when state is current
+  --dry-run        print the resolved plan; write nothing
+
+Global options:
+  --version        print suite <version> and exit 0
+  --help           print this text and exit 0
+
+The default root is ${PREFIX:-$HOME/.local}, so the default bin directory is
+${PREFIX:-$HOME/.local}/bin. With no tool names, install selects the nine
+public tools in manifest.tsv. suite never edits PATH or shell startup files.
+EOF
+}
+
+die() {
+	local code=$1 tool=$2 stage=$3
+	shift 3
+	printf 'suite: %s: %s: %s: %s\n' "${cmd:--}" "$tool" "$stage" "$*" >&2
+	exit "$code"
+}
+
+err_tool() {
+	local code=$1 tool=$2 stage=$3
+	shift 3
+	printf 'suite: %s: %s: %s: %s\n' "$cmd" "$tool" "$stage" "$*" >&2
+}
+
+say() {
+	printf '%s\n' "$*"
+}
+
+count_tabs() {
+	local s=$1 n=0
+	while [[ $s == *$'\t'* ]]; do
+		s=${s#*$'\t'}
+		n=$((n + 1))
+	done
+	printf '%s' "$n"
+}
+
+# Split a tab-separated line into TSV, preserving empty fields. Bash read
+# treats tab as IFS whitespace, so empty middle fields would otherwise shift.
+TSV=()
+split_tsv() {
+	local line=$1 n
+	line=${line//$'\t'/|}
+	line+='|__suite_tsv_end__'
+	IFS='|' read -r -a TSV <<<"$line"
+	n=${#TSV[@]}
+	unset "TSV[$((n - 1))]"
+}
+
+parse_versions() {
+	local line key value lineno=0
+	[ -f "$versions_file" ] || die 2 - manifest "missing versions.env"
+	while IFS= read -r line || [ -n "$line" ]; do
+		lineno=$((lineno + 1))
+		case $line in
+		'' | '#'*) continue ;;
+		esac
+		if [[ ! $line =~ ^([A-Z][A-Z0-9_]*)=([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)$ ]]; then
+			die 2 - manifest "invalid versions.env line $lineno"
+		fi
+		key=${BASH_REMATCH[1]}
+		value=${BASH_REMATCH[2]}
+		[ -z "${VERSIONS[$key]+x}" ] || die 2 - manifest "duplicate versions.env key $key"
+		VERSIONS[$key]=$value
+	done <"$versions_file"
+	[ -n "${VERSIONS[SUITE_VERSION]+x}" ] || die 2 - manifest "versions.env has no SUITE_VERSION"
+}
+
+parse_manifest() {
+	local line tool repo key prefix mode shell members public sha_a sha_b value lineno=0
+	local -A seen_tool=() seen_key=()
+	[ -f "$manifest_file" ] || die 2 - manifest "missing manifest.tsv"
+
+	IFS= read -r line <"$manifest_file" || die 2 - manifest "empty manifest.tsv"
+	[ "$line" = $'tool\trepo\tversion_key\tarchive_prefix\tinstall_mode\tshell\tmembers\tpublic\tsha256_amd64\tsha256_arm64' ] ||
+		die 2 - manifest "manifest.tsv header is not the fixed ten-column header"
+
+	while IFS= read -r line || [ -n "$line" ]; do
+		lineno=$((lineno + 1))
+		[ -n "$line" ] || die 2 - manifest "blank line $((lineno + 1)) in manifest.tsv"
+		case $line in
+		'#'*) die 2 - manifest "comment line $((lineno + 1)) in manifest.tsv" ;;
+		esac
+		[ "$(count_tabs "$line")" -eq 9 ] ||
+			die 2 - manifest "manifest.tsv line $((lineno + 1)) does not have ten columns"
+		split_tsv "$line"
+		[ "${#TSV[@]}" -eq 10 ] ||
+			die 2 - manifest "manifest.tsv line $((lineno + 1)) does not have ten columns"
+		tool=${TSV[0]} repo=${TSV[1]} key=${TSV[2]} prefix=${TSV[3]} mode=${TSV[4]}
+		shell=${TSV[5]} members=${TSV[6]} public=${TSV[7]} sha_a=${TSV[8]} sha_b=${TSV[9]}
+
+		[[ $tool =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 - manifest "invalid tool name: $tool"
+		[[ $repo =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 - manifest "$tool: invalid repo"
+		[[ $prefix =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 - manifest "$tool: invalid archive_prefix"
+		[ -n "${VERSIONS[$key]+x}" ] || die 2 - manifest "$tool: unknown version_key $key"
+		[[ ${VERSIONS[$key]} =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] ||
+			die 2 - manifest "$tool: invalid version for $key"
+		case $mode in
+		bin-dir | stage-prefix) ;;
+		*) die 2 - manifest "$tool: invalid install_mode $mode" ;;
+		esac
+		case $shell in
+		bash | sh) ;;
+		*) die 2 - manifest "$tool: invalid shell $shell" ;;
+		esac
+		if [ -n "$members" ]; then
+			[[ $members =~ ^[a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*$ ]] ||
+				die 2 - manifest "$tool: invalid members list"
+		fi
+		case $public in
+		0 | 1) ;;
+		*) die 2 - manifest "$tool: invalid public value $public" ;;
+		esac
+		for value in "$sha_a" "$sha_b"; do
+			[ -z "$value" ] || [[ $value =~ ^[0-9a-f]{64}$ ]] ||
+				die 2 - manifest "$tool: invalid checksum pin"
+		done
+		[ -z "${seen_tool[$tool]+x}" ] || die 2 - manifest "duplicate tool row: $tool"
+		[ -z "${seen_key[$key]+x}" ] || die 2 - manifest "version_key reused: $key"
+		seen_tool[$tool]=1
+		seen_key[$key]=1
+
+		TOOLS+=("$tool")
+		M_REPO[$tool]=$repo
+		M_KEY[$tool]=$key
+		M_PREFIX[$tool]=$prefix
+		M_MODE[$tool]=$mode
+		M_SHELL[$tool]=$shell
+		M_MEMBERS[$tool]=$members
+		M_PUBLIC[$tool]=$public
+		M_SHA_AMD64[$tool]=$sha_a
+		M_SHA_ARM64[$tool]=$sha_b
+	done < <(tail -n +2 "$manifest_file")
+
+	[ "${#TOOLS[@]}" -gt 0 ] || die 2 - manifest "manifest.tsv has no tool rows"
+}
+
+detect_platform() {
+	local os machine
+	os=$(uname -s)
+	[ "$os" = Linux ] || die 1 - platform "unsupported operating system: $os"
+	machine=$(uname -m)
+	case $machine in
+	x86_64 | amd64) ARCH=amd64 ;;
+	aarch64 | arm64) ARCH=arm64 ;;
+	*) die 1 - platform "unsupported architecture: $machine" ;;
+	esac
+}
+
+require_commands() {
+	local name
+	for name in "$@"; do
+		command -v "$name" >/dev/null 2>&1 || die 1 - platform "missing required command: $name"
+	done
+}
+
+require_install_commands() {
+	require_commands mkdir mktemp install rm sha256sum tar awk sed grep uname bash sh
+}
+
+abspath() {
+	case $1 in
+	/*) printf '%s' "$1" ;;
+	*) printf '%s/%s' "$PWD" "$1" ;;
+	esac
+}
+
+validate_base_url() {
+	local url=$1 rest host
+	[[ $url == https://* ]] || die 3 - security "base URL must use HTTPS: $url"
+	[[ $url != *'?'* && $url != *'#'* ]] || die 3 - security "base URL must not have a query or fragment"
+	[[ $url != */ ]] || die 3 - security "base URL must not end with a slash"
+	[[ $url != *' '* ]] || die 3 - security "base URL must not contain spaces"
+	rest=${url#https://}
+	host=${rest%%/*}
+	[ -n "$host" ] || die 3 - security "base URL has an empty host"
+	[[ $host != *@* ]] || die 3 - security "base URL must not contain userinfo"
+	[[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?$ ]] ||
+		die 3 - security "base URL has an invalid host"
+}
+
+resolve_target() {
+	local check_write=$1 path parent
+	if [ -n "$bin_dir" ] && [ -n "$prefix_dir" ]; then
+		die 2 - usage "--bin-dir and --prefix are mutually exclusive"
+	fi
+	if [ -n "$bin_dir" ]; then
+		path=$bin_dir
+	elif [ -n "$prefix_dir" ]; then
+		path=$prefix_dir/bin
+	else
+		path=${PREFIX:-$HOME/.local}/bin
+	fi
+	[ -n "$path" ] || die 2 - usage "empty install directory"
+	[ "$path" != / ] || die 2 - usage "refusing to use / as the install directory"
+	if [ -e "$path" ] && [ ! -d "$path" ]; then
+		die 2 - usage "install directory is not a directory: $path"
+	fi
+	TARGET=$(abspath "$path")
+	STATE_FILE=$TARGET/.suite-state.tsv
+	if [ "$check_write" = 1 ]; then
+		parent=$TARGET
+		while [ ! -e "$parent" ]; do
+			parent=$(dirname "$parent")
+		done
+		[ -w "$parent" ] || die 1 - install "no writable parent directory for $TARGET"
+	fi
+}
+
+select_tools() {
+	local tool
+	local -A seen=()
+	if [ "${#tool_names[@]}" -eq 0 ]; then
+		for tool in "${TOOLS[@]}"; do
+			[ "${M_PUBLIC[$tool]}" = 1 ] && SELECTED+=("$tool")
+		done
+		return
+	fi
+	for tool in "${tool_names[@]}"; do
+		[ -n "${M_PUBLIC[$tool]+x}" ] || die 2 - usage "unknown tool: $tool"
+		[ -z "${seen[$tool]+x}" ] || die 2 - usage "duplicate tool: $tool"
+		seen[$tool]=1
+		[ "${M_PUBLIC[$tool]}" = 1 ] || die 2 "$tool" manifest "private tool is not installable"
+		SELECTED+=("$tool")
+	done
+}
+
+load_state() {
+	local line tool version sha files
+	local -A seen=()
+	STATE_LINE=()
+	STATE_ORDER=()
+	[ -n "$STATE_FILE" ] || return 0
+	[ -e "$STATE_FILE" ] || return 0
+	[ -L "$STATE_FILE" ] && die 3 - security "state file is a symlink: $STATE_FILE"
+	[ -f "$STATE_FILE" ] || return 0
+	{
+		IFS= read -r line || return 0
+		[ "$line" = "$state_header" ] || return 0
+		while IFS= read -r line || [ -n "$line" ]; do
+			[ -n "$line" ] || continue
+			[ "$(count_tabs "$line")" -eq 4 ] || continue
+			split_tsv "$line"
+			[ "${#TSV[@]}" -eq 5 ] || continue
+			tool=${TSV[0]} version=${TSV[1]} sha=${TSV[2]} files=${TSV[4]}
+			[ -n "$tool" ] || continue
+			[ -z "${seen[$tool]+x}" ] || continue
+			seen[$tool]=1
+			STATE_LINE[$tool]=$line
+			STATE_ORDER+=("$tool")
+		done
+	} <"$STATE_FILE"
+}
+
+write_state() {
+	local tmp tool
+	tmp=$(mktemp "$TARGET/.suite-state.XXXXXXXX") || return 1
+	chmod 0644 "$tmp"
+	{
+		printf '%s\n' "$state_header"
+		for tool in "${STATE_ORDER[@]}"; do
+			printf '%s\n' "${STATE_LINE[$tool]}"
+		done
+	} >"$tmp" || {
+		rm -f -- "$tmp"
+		return 1
+	}
+	mv -f -- "$tmp" "$STATE_FILE" || {
+		rm -f -- "$tmp"
+		return 1
+	}
+}
+
+state_set() {
+	local tool=$1 version=$2 sha=$3 files=$4
+	if [ -z "${STATE_LINE[$tool]+x}" ]; then
+		STATE_ORDER+=("$tool")
+	fi
+	STATE_LINE[$tool]=$(printf '%s\t%s\t%s\t%s\t%s' "$tool" "$version" "$sha" "${VERSIONS[SUITE_VERSION]}" "$files")
+	write_state
+}
+
+sha_of() {
+	sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
+}
+
+state_files_ok() {
+	local files=$1 pair name want got
+	local -a pairs=()
+	[ -n "$files" ] || return 1
+	IFS=',' read -r -a pairs <<<"$files"
+	for pair in "${pairs[@]}"; do
+		name=${pair%%=*}
+		want=${pair#*=}
+		[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+		[[ $want =~ ^[0-9a-f]{64}$ ]] || return 1
+		[ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ] || return 1
+		got=$(sha_of "$TARGET/$name") || return 1
+		[ "$got" = "$want" ] || return 1
+	done
+	return 0
+}
+
+state_current() {
+	local tool=$1 version=$2 line st_version st_files
+	line=${STATE_LINE[$tool]:-}
+	[ -n "$line" ] || return 1
+	split_tsv "$line"
+	[ "${#TSV[@]}" -eq 5 ] || return 1
+	st_version=${TSV[1]} st_files=${TSV[4]}
+	[ "$st_version" = "$version" ] || return 1
+	state_files_ok "$st_files"
+}
+
+download() {
+	local url=$1 dest=$2
+	curl --fail --silent --show-error --location \
+		--proto '=https' --proto-redir '=https' \
+		--connect-timeout 15 --max-time 300 \
+		--output "$dest" -- "$url"
+}
+
+parse_sums() {
+	local tool=$1 file=$2 expected=$3 line name hash lineno=0
+	SUM=()
+	[ -L "$file" ] && {
+		err_tool 3 "$tool" security "SHA256SUMS is a symlink"
+		return 3
+	}
+	[ -f "$file" ] || {
+		err_tool 1 "$tool" download "missing SHA256SUMS"
+		return 1
+	}
+	while IFS= read -r line || [ -n "$line" ]; do
+		lineno=$((lineno + 1))
+		[ -n "$line" ] || continue
+		if [[ ! $line =~ ^([0-9a-f]{64})\ \ ([^/]+)$ ]]; then
+			err_tool 1 "$tool" checksum "malformed SHA256SUMS line $lineno"
+			return 1
+		fi
+		hash=${BASH_REMATCH[1]}
+		name=${BASH_REMATCH[2]}
+		if [ "$name" = "$expected" ] && [ -n "${SUM[$name]+x}" ]; then
+			err_tool 1 "$tool" checksum "duplicate SHA256SUMS line for $expected"
+			return 1
+		fi
+		[ -n "${SUM[$name]+x}" ] || SUM[$name]=$hash
+	done <"$file"
+	[ -n "${SUM[$expected]+x}" ] || {
+		err_tool 1 "$tool" checksum "SHA256SUMS has no line for $expected"
+		return 1
+	}
+}
+
+inspect_archive() {
+	local tool=$1 archive=$2 top=$3 size listing reason
+	size=$(wc -c <"$archive") || {
+		err_tool 1 "$tool" extract "cannot read archive"
+		return 1
+	}
+	if [ "$size" -gt 268435456 ]; then
+		err_tool 3 "$tool" security "compressed archive is larger than 256 MiB"
+		return 3
+	fi
+	listing=$(tar -tvzf "$archive" 2>/dev/null) || {
+		err_tool 1 "$tool" extract "cannot list archive"
+		return 1
+	}
+	reason=$(printf '%s\n' "$listing" | awk -v top="$top" '
+		BEGIN { count = 0; total = 0; install_sh = 0; why = "" }
+		{
+			count++
+			total += $3 + 0
+			mode = substr($1, 1, 1)
+			name = $6
+			for (i = 7; i <= NF; i++) name = name " " $i
+			if (why != "") next
+			if (mode != "-" && mode != "d") { why = "member is not a regular file or directory: " name; next }
+			if (name ~ /^\//) { why = "absolute member: " name; next }
+			stripped = name
+			sub(/\/$/, "", stripped)
+			parts = split(stripped, comp, "/")
+			for (i = 1; i <= parts; i++) {
+				if (comp[i] == ".." || comp[i] == ".") { why = "unsafe path component: " name; next }
+			}
+			if (why != "") next
+			if (name != top "/" && index(name, top "/") != 1) { why = "member outside top-level directory: " name; next }
+			if (name in seen) { why = "duplicate member: " name; next }
+			seen[name] = 1
+			if (name == top "/install.sh" && mode == "-") install_sh = 1
+		}
+		END {
+			if (why == "" && count > 10000) why = "archive has more than 10000 members"
+			if (why == "" && install_sh != 1) why = "missing top-level install.sh"
+			if (why == "" && total > 536870912) why = "uncompressed archive is larger than 512 MiB"
+			if (why != "") print why
+		}
+	')
+	if [ -n "$reason" ]; then
+		err_tool 3 "$tool" security "$reason"
+		return 3
+	fi
+}
+
+install_tool() {
+	local tool=$1
+	local repo=${M_REPO[$tool]}
+	local version=${VERSIONS[${M_KEY[$tool]}]}
+	local prefix=${M_PREFIX[$tool]}
+	local mode=${M_MODE[$tool]}
+	local shell_cmd=${M_SHELL[$tool]}
+	local members=${M_MEMBERS[$tool]}
+	local archive=${prefix}_${version}_linux_${ARCH}.tar.gz
+	local top=${archive%.tar.gz}
+	local work=$tmp_root/$tool
+	local archive_path sums_path digest pin staged name match src_hash tgt_hash got
+	local stage_prefix=
+	local installer_status=0
+	local -a expected=() member_list=()
+	local -A counted=()
+
+	if [ "$force" != 1 ] && state_current "$tool" "$version"; then
+		say "suite: $tool $version up-to-date ($TARGET)"
+		return 0
+	fi
+
+	mkdir -p -- "$work" || {
+		err_tool 1 "$tool" install "cannot create private work directory"
+		return 1
+	}
+
+	if [ -n "$from_dir" ]; then
+		archive_path=$from_dir/$archive
+		sums_path=$from_dir/SHA256SUMS
+		[ -L "$archive_path" ] && {
+			err_tool 3 "$tool" security "symlinked archive refused: $archive_path"
+			return 3
+		}
+		[ -f "$archive_path" ] || {
+			err_tool 1 "$tool" download "missing archive: $archive_path"
+			return 1
+		}
+		[ -L "$sums_path" ] && {
+			err_tool 3 "$tool" security "symlinked SHA256SUMS refused: $sums_path"
+			return 3
+		}
+		[ -f "$sums_path" ] || {
+			err_tool 1 "$tool" download "missing SHA256SUMS: $sums_path"
+			return 1
+		}
+	else
+		archive_path=$work/$archive
+		sums_path=$work/SHA256SUMS
+		download "$base_url/$repo/releases/download/v$version/SHA256SUMS" "$sums_path" || {
+			err_tool 1 "$tool" download "could not download SHA256SUMS"
+			return 1
+		}
+		download "$base_url/$repo/releases/download/v$version/$archive" "$archive_path" || {
+			err_tool 1 "$tool" download "could not download $archive"
+			return 1
+		}
+	fi
+
+	parse_sums "$tool" "$sums_path" "$archive" || return $?
+	digest=$(sha_of "$archive_path") || {
+		err_tool 1 "$tool" checksum "could not hash archive"
+		return 1
+	}
+	[ -n "$digest" ] || {
+		err_tool 1 "$tool" checksum "could not hash archive"
+		return 1
+	}
+	if [ "$digest" != "${SUM[$archive]}" ]; then
+		err_tool 1 "$tool" checksum "archive digest does not match SHA256SUMS"
+		return 1
+	fi
+	pin=
+	if [ "$ARCH" = amd64 ]; then pin=${M_SHA_AMD64[$tool]}; else pin=${M_SHA_ARM64[$tool]}; fi
+	if [ -n "$pin" ]; then
+		if [ "$pin" != "$digest" ] || [ "$pin" != "${SUM[$archive]}" ]; then
+			err_tool 1 "$tool" checksum "manifest checksum pin disagrees with the release"
+			return 1
+		fi
+	fi
+
+	inspect_archive "$tool" "$archive_path" "$top" || return $?
+
+	mkdir -p -- "$work/extract" || {
+		err_tool 1 "$tool" extract "cannot create extraction directory"
+		return 1
+	}
+	if ! (umask 022 && tar -xzf "$archive_path" -C "$work/extract" --no-same-owner); then
+		err_tool 1 "$tool" extract "tar extraction failed"
+		return 1
+	fi
+	local top_path=$work/extract/$top
+	[ -d "$top_path" ] || {
+		err_tool 3 "$tool" security "archive top-level directory mismatch: $top"
+		return 3
+	}
+	if ! { [ -f "$top_path/install.sh" ] && [ ! -L "$top_path/install.sh" ]; }; then
+		err_tool 3 "$tool" security "archive has no regular top-level install.sh"
+		return 3
+	fi
+
+	if [ -n "$members" ]; then
+		IFS=',' read -r -a member_list <<<"$members"
+	fi
+
+	if [ "$mode" = bin-dir ]; then
+		local -a args=(--bin-dir "$TARGET")
+		if [ "${#member_list[@]}" -gt 0 ]; then
+			args+=("${member_list[@]}")
+		fi
+		(cd "$top_path" && "$shell_cmd" ./install.sh "${args[@]}") || installer_status=$?
+		if [ "$installer_status" -ne 0 ]; then
+			err_tool 1 "$tool" install "installer exited $installer_status"
+			return 1
+		fi
+		if [ "${#member_list[@]}" -gt 0 ]; then
+			expected=("${member_list[@]}")
+		else
+			expected=("$tool")
+		fi
+	else
+		stage_prefix=$work/stage
+		mkdir -p -- "$stage_prefix" || {
+			err_tool 1 "$tool" install "cannot create stage prefix"
+			return 1
+		}
+		(cd "$top_path" && "$shell_cmd" ./install.sh --prefix "$stage_prefix") || installer_status=$?
+		if [ "$installer_status" -ne 0 ]; then
+			err_tool 1 "$tool" install "installer exited $installer_status"
+			return 1
+		fi
+		[ -d "$stage_prefix/bin" ] || {
+			err_tool 1 "$tool" verify "installer produced no staged bin directory"
+			return 1
+		}
+		expected=("$tool")
+		for name in "${member_list[@]}"; do
+			expected+=("$name")
+		done
+	fi
+
+	local -a sorted=()
+	mapfile -t sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort -u)
+	for name in "${sorted[@]}"; do
+		match=$(find "$top_path" -type f -name "$name" -print 2>/dev/null | head -n 2)
+		if ! { [ -n "$match" ] && [ "$(printf '%s\n' "$match" | wc -l)" -eq 1 ]; }; then
+			err_tool 1 "$tool" verify "archive does not have exactly one regular member named $name"
+			return 1
+		fi
+		src_hash=$(sha_of "$match")
+
+		if [ "$mode" = stage-prefix ]; then
+			staged=$stage_prefix/bin/$name
+			if ! { [ -f "$staged" ] && [ ! -L "$staged" ] && [ -x "$staged" ]; }; then
+				err_tool 1 "$tool" verify "installer did not stage an executable $name"
+				return 1
+			fi
+			got=$(sha_of "$staged")
+			[ "$got" = "$src_hash" ] || {
+				err_tool 1 "$tool" verify "staged $name does not match the archive member"
+				return 1
+			}
+			install -m 0755 -- "$staged" "$TARGET/$name" || {
+				err_tool 1 "$tool" install "could not install $name"
+				return 1
+			}
+		fi
+
+		if ! { [ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ]; }; then
+			err_tool 1 "$tool" verify "missing executable $name in $TARGET"
+			return 1
+		fi
+		tgt_hash=$(sha_of "$TARGET/$name")
+		[ "$tgt_hash" = "$src_hash" ] || {
+			err_tool 1 "$tool" verify "$name does not match the archive member"
+			return 1
+		}
+		counted[$name]=$tgt_hash
+	done
+
+	local files='' joined=''
+	for name in "${sorted[@]}"; do
+		[ -n "${counted[$name]+x}" ] || {
+			err_tool 1 "$tool" verify "missing verified file $name"
+			return 1
+		}
+	done
+	for name in "${sorted[@]}"; do
+		if [ -n "$joined" ]; then
+			joined+=,
+		fi
+		joined+="$name=${counted[$name]}"
+	done
+	files=$joined
+
+	if ! state_set "$tool" "$version" "$digest" "$files"; then
+		err_tool 1 "$tool" state "could not write $STATE_FILE"
+		return 1
+	fi
+	say "suite: installed $tool $version $archive -> $TARGET"
+}
+
+list_tools() {
+	local tool version line st_version st_files status files installed
+	for tool in "${TOOLS[@]}"; do
+		version=${VERSIONS[${M_KEY[$tool]}]}
+		installed=-
+		files=-
+		if [ "${M_PUBLIC[$tool]}" != 1 ]; then
+			status=private
+		elif [ -n "${STATE_LINE[$tool]+x}" ]; then
+			line=${STATE_LINE[$tool]}
+			split_tsv "$line"
+			[ "${#TSV[@]}" -eq 5 ] || continue
+			st_version=${TSV[1]} st_files=${TSV[4]}
+			installed=$st_version
+			files=$(printf '%s' "$st_files" | sed 's/=[0-9a-f]\{64\}//g')
+			if [ "$st_version" != "$version" ]; then
+				status=outdated
+			elif state_files_ok "$st_files"; then
+				status=up-to-date
+			else
+				status=damaged
+			fi
+		else
+			status=missing
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\n' "$tool" "$version" "$installed" "$status" "$files"
+	done
+}
+
+print_dry_run() {
+	local tool repo version prefix archive source invocation mode members
+	for tool in "${SELECTED[@]}"; do
+		repo=${M_REPO[$tool]}
+		version=${VERSIONS[${M_KEY[$tool]}]}
+		prefix=${M_PREFIX[$tool]}
+		mode=${M_MODE[$tool]}
+		members=${M_MEMBERS[$tool]}
+		archive=${prefix}_${version}_linux_${ARCH}.tar.gz
+		if [ -n "$from_dir" ]; then
+			source=$from_dir/$archive
+			[ -L "$from_dir" ] && die 3 "$tool" security "symlinked --from directory refused: $from_dir"
+			[ -L "$source" ] && die 3 "$tool" security "symlinked archive refused: $source"
+			[ -f "$source" ] || die 1 "$tool" download "missing archive: $source"
+			[ -L "$from_dir/SHA256SUMS" ] && die 3 "$tool" security "symlinked SHA256SUMS refused"
+			[ -f "$from_dir/SHA256SUMS" ] || die 1 "$tool" download "missing SHA256SUMS in $from_dir"
+		else
+			source=$base_url/$repo/releases/download/v$version/$archive
+		fi
+		if [ "$mode" = bin-dir ]; then
+			invocation="${M_SHELL[$tool]} ./install.sh --bin-dir $TARGET"
+			[ -n "$members" ] && invocation+=" $(printf '%s' "$members" | tr ',' ' ')"
+		else
+			invocation="${M_SHELL[$tool]} ./install.sh --prefix <private-temp>/bin"
+		fi
+		printf 'suite: dry-run %s %s %s from %s -> %s [%s]\n' "$tool" "$version" "$archive" "$source" "$TARGET" "$invocation"
+	done
+}
+
+add_positional() {
+	local arg=$1
+	if [ -z "$cmd" ]; then
+		case $arg in
+		install | list) cmd=$arg ;;
+		update | doctor) die 2 - usage "command not available in this build: $arg" ;;
+		*) die 2 - usage "unknown command: $arg" ;;
+		esac
+	else
+		tool_names+=("$arg")
+	fi
+}
+
+parse_args() {
+	local arg value
+	while [ "$#" -gt 0 ]; do
+		arg=$1
+		shift
+		if [ "$end_options" = 1 ]; then
+			add_positional "$arg"
+			continue
+		fi
+		case $arg in
+		--)
+			end_options=1
+			;;
+		--version) show_version=1 ;;
+		--help | -h) show_help=1 ;;
+		--force) force=1 ;;
+		--dry-run) dry_run=1 ;;
+		--bin-dir | --prefix | --from | --base-url)
+			[ "$#" -ge 1 ] || die 2 - usage "missing value for $arg"
+			value=$1
+			shift
+			case $arg in
+			--bin-dir) bin_dir=$value ;;
+			--prefix) prefix_dir=$value ;;
+			--from) from_dir=$value ;;
+			--base-url) base_url=$value ;;
+			esac
+			;;
+		--bin-dir=* | --prefix=* | --from=* | --base-url=*)
+			value=${arg#*=}
+			[ -n "$value" ] || die 2 - usage "missing value for ${arg%%=*}"
+			case ${arg%%=*} in
+			--bin-dir) bin_dir=$value ;;
+			--prefix) prefix_dir=$value ;;
+			--from) from_dir=$value ;;
+			--base-url) base_url=$value ;;
+			esac
+			;;
+		-*) die 2 - usage "unknown option: $arg" ;;
+		*) add_positional "$arg" ;;
+		esac
+	done
+}
+
+cleanup() {
+	# shellcheck disable=SC2317 # called from the EXIT/INT/TERM/HUP traps
+	if [ -n "${tmp_root:-}" ] && [ -d "$tmp_root" ]; then
+		rm -rf -- "$tmp_root"
+	fi
+}
+
+main() {
+	parse_args "$@"
+
+	if [ "$show_help" = 1 ]; then
+		parse_versions
+		usage
+		exit 0
+	fi
+	if [ "$show_version" = 1 ]; then
+		parse_versions
+		printf 'suite %s\n' "${VERSIONS[SUITE_VERSION]}"
+		exit 0
+	fi
+	[ -n "$cmd" ] || {
+		usage >&2
+		exit 2
+	}
+
+	if [ -n "$bin_dir" ] && [ -n "$prefix_dir" ]; then
+		die 2 - usage "--bin-dir and --prefix are mutually exclusive"
+	fi
+	if [ -n "$from_dir" ] && [ -n "$base_url" ]; then
+		die 2 - usage "--from and --base-url are mutually exclusive"
+	fi
+	if [ -n "$base_url" ]; then
+		validate_base_url "$base_url"
+	else
+		base_url=$default_base
+		validate_base_url "$base_url"
+	fi
+	if [ -n "$from_dir" ]; then
+		from_dir=$(abspath "$from_dir")
+	fi
+
+	parse_versions
+	parse_manifest
+	detect_platform
+
+	if [ "$cmd" = list ]; then
+		[ "${#tool_names[@]}" -eq 0 ] || die 2 - usage "list takes no tool names"
+		resolve_target 0
+		load_state
+		require_commands sha256sum awk sed
+		list_tools
+		exit 0
+	fi
+
+	select_tools
+	resolve_target 1
+	if [ "$dry_run" = 1 ]; then
+		load_state
+		if [ -n "$from_dir" ]; then
+			[ -d "$from_dir" ] || die 1 - download "--from is not a directory: $from_dir"
+			[ -L "$from_dir" ] && die 3 - security "symlinked --from directory refused: $from_dir"
+		fi
+		print_dry_run
+		exit 0
+	fi
+
+	require_install_commands
+	if [ -z "$from_dir" ]; then
+		require_commands curl
+	fi
+	if [ -n "$from_dir" ]; then
+		[ -L "$from_dir" ] && die 3 - security "symlinked --from directory refused: $from_dir"
+		[ -d "$from_dir" ] || die 1 - download "--from is not a directory: $from_dir"
+	fi
+
+	umask 022
+	mkdir -p -- "$TARGET" || die 1 - install "cannot create $TARGET"
+	load_state
+
+	tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/suite.XXXXXXXX") || die 1 - install "cannot create a private temp directory"
+	chmod 700 "$tmp_root"
+	trap cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+
+	local tool rc first=0
+	for tool in "${SELECTED[@]}"; do
+		set +e
+		install_tool "$tool"
+		rc=$?
+		set -e
+		if [ "$rc" -ne 0 ]; then
+			[ "$first" -ne 0 ] || first=$rc
+		fi
+	done
+
+	case ":$PATH:" in
+	*":$TARGET:"*) ;;
+	*) printf 'suite: note: %s is not on PATH\n' "$TARGET" >&2 ;;
+	esac
+	exit "$first"
+}
+
+main "$@"
