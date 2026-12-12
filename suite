@@ -25,12 +25,17 @@ dry_run=0
 show_version=0
 show_help=0
 end_options=0
+plugins=
+assetlist_binaries=
+kb_stats=1
+kb_stats_set=0
 
 declare -A VERSIONS=()
 TOOLS=()
 declare -A M_REPO=() M_KEY=() M_PREFIX=() M_MODE=() M_SHELL=() M_MEMBERS=()
 declare -A M_PUBLIC=() M_SHA_AMD64=() M_SHA_ARM64=()
 SELECTED=()
+MEMBER_LIST=()
 
 ARCH=
 TARGET=
@@ -39,16 +44,25 @@ declare -A STATE_LINE=()
 STATE_ORDER=()
 declare -A SUM=()
 tmp_root=
+DOCTOR_PROBLEMS=0
 
 usage() {
 	cat <<'EOF'
 Usage:
   suite install [tool...] [options]
+  suite update [tool...] [options]
   suite list [options]
+  suite doctor [options]
   suite --version
   suite --help
 
-Install options:
+Commands:
+  install   install the selected tools (all nine public tools by default)
+  update    reinstall installed tools whose pin differs; never adds tools
+  list      print one row per manifest tool (read-only)
+  doctor    check the platform, dependencies, manifest, state and files
+
+Install/update options:
   --bin-dir DIR    directory that receives the commands (exactly this path)
   --prefix DIR     install root; commands go to DIR/bin
   --from DIR       read a flat local release set instead of downloading
@@ -56,13 +70,21 @@ Install options:
   --force          reinstall the pinned version even when state is current
   --dry-run        print the resolved plan; write nothing
 
+Selection options (the tool must be selected):
+  --plugins LIST               report-plugins: comma-separated plugin commands
+  --assetlist-binaries LIST    assetlist: assetlist, assetlist-tui or both
+  --knowledgebase-stats        knowledgebase: install the stats extension (default)
+  --no-knowledgebase-stats     knowledgebase: leave an installed stats file alone
+
 Global options:
   --version        print suite <version> and exit 0
   --help           print this text and exit 0
 
 The default root is ${PREFIX:-$HOME/.local}, so the default bin directory is
 ${PREFIX:-$HOME/.local}/bin. With no tool names, install selects the nine
-public tools in manifest.tsv. suite never edits PATH or shell startup files.
+public tools in manifest.tsv and update considers only installed tools.
+suite never edits PATH or shell startup files. Updates come from the pins in
+this checkout; update never edits versions.env, manifest.tsv or git.
 EOF
 }
 
@@ -271,7 +293,7 @@ select_tools() {
 		for tool in "${TOOLS[@]}"; do
 			[ "${M_PUBLIC[$tool]}" = 1 ] && SELECTED+=("$tool")
 		done
-		return
+		return 0
 	fi
 	for tool in "${tool_names[@]}"; do
 		[ -n "${M_PUBLIC[$tool]+x}" ] || die 2 - usage "unknown tool: $tool"
@@ -280,6 +302,130 @@ select_tools() {
 		[ "${M_PUBLIC[$tool]}" = 1 ] || die 2 "$tool" manifest "private tool is not installable"
 		SELECTED+=("$tool")
 	done
+}
+
+# update never adds a tool: with no names it considers installed public tools;
+# with names an uninstalled tool is reported and left alone.
+select_update_tools() {
+	local tool
+	local -A seen=()
+	if [ "${#tool_names[@]}" -eq 0 ]; then
+		for tool in "${TOOLS[@]}"; do
+			[ "${M_PUBLIC[$tool]}" = 1 ] || continue
+			if [ -n "${STATE_LINE[$tool]+x}" ]; then
+				SELECTED+=("$tool")
+			else
+				say "suite: $tool skipped (not installed)"
+			fi
+		done
+		return
+	fi
+	for tool in "${tool_names[@]}"; do
+		[ -n "${M_PUBLIC[$tool]+x}" ] || die 2 - usage "unknown tool: $tool"
+		[ -z "${seen[$tool]+x}" ] || die 2 - usage "duplicate tool: $tool"
+		seen[$tool]=1
+		[ "${M_PUBLIC[$tool]}" = 1 ] || die 2 "$tool" manifest "private tool is not installable"
+		if [ -n "${STATE_LINE[$tool]+x}" ]; then
+			SELECTED+=("$tool")
+		else
+			say "suite: $tool skipped (not installed)"
+		fi
+	done
+}
+
+members_include_core() {
+	local tool=$1
+	case ",${M_MEMBERS[$tool]}," in
+	*",$tool,"*) return 0 ;;
+	esac
+	return 1
+}
+
+set_members() {
+	local tool=$1
+	local list=${M_MEMBERS[$tool]}
+	MEMBER_LIST=()
+	case $tool in
+	report-plugins)
+		if [ -n "$plugins" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$plugins"
+		elif [ -n "$list" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$list"
+		fi
+		;;
+	assetlist)
+		if [ -n "$assetlist_binaries" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$assetlist_binaries"
+		elif [ -n "$list" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$list"
+		fi
+		;;
+	knowledgebase)
+		if [ "$kb_stats" = 1 ] && [ -n "$list" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$list"
+		fi
+		;;
+	*)
+		if [ -n "$list" ]; then
+			IFS=',' read -r -a MEMBER_LIST <<<"$list"
+		fi
+		;;
+	esac
+}
+
+selection_has_tool() {
+	local want=$1 tool
+	for tool in "${SELECTED[@]}"; do
+		[ "$tool" = "$want" ] && return 0
+	done
+	return 1
+}
+
+validate_plugins() {
+	local token
+	local -A seen=()
+	[ -n "$plugins" ] || die 2 - usage "--plugins needs a non-empty list"
+	IFS=',' read -r -a tokens <<<"$plugins"
+	for token in "${tokens[@]}"; do
+		[ -n "$token" ] || die 2 - usage "--plugins has an empty member"
+		[[ $token =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 - usage "--plugins has an invalid member: $token"
+		case ",${M_MEMBERS[report-plugins]}," in
+		*",$token,"*) ;;
+		*) die 2 - usage "--plugins has an unknown member: $token" ;;
+		esac
+		[ -z "${seen[$token]+x}" ] || die 2 - usage "--plugins repeats $token"
+		seen[$token]=1
+	done
+}
+
+validate_assetlist_binaries() {
+	local token
+	local -A seen=()
+	[ -n "$assetlist_binaries" ] || die 2 - usage "--assetlist-binaries needs a non-empty list"
+	IFS=',' read -r -a tokens <<<"$assetlist_binaries"
+	for token in "${tokens[@]}"; do
+		[ -n "$token" ] || die 2 - usage "--assetlist-binaries has an empty member"
+		case $token in
+		assetlist | assetlist-tui) ;;
+		*) die 2 - usage "--assetlist-binaries has an unknown member: $token" ;;
+		esac
+		[ -z "${seen[$token]+x}" ] || die 2 - usage "--assetlist-binaries repeats $token"
+		seen[$token]=1
+	done
+}
+
+validate_selections() {
+	if [ -n "$plugins" ]; then
+		selection_has_tool report-plugins || die 2 - usage "--plugins requires report-plugins in the selected tools"
+		validate_plugins
+	fi
+	if [ -n "$assetlist_binaries" ]; then
+		selection_has_tool assetlist || die 2 - usage "--assetlist-binaries requires assetlist in the selected tools"
+		validate_assetlist_binaries
+	fi
+	if [ "$kb_stats_set" = 1 ]; then
+		selection_has_tool knowledgebase || die 2 - usage "--knowledgebase-stats/--no-knowledgebase-stats requires knowledgebase in the selected tools"
+	fi
 }
 
 load_state() {
@@ -341,16 +487,30 @@ sha_of() {
 	sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
 }
 
-state_files_ok() {
-	local files=$1 pair name want got
+# The files field is a comma-separated list of basename=sha256hex pairs.
+state_files_field_ok() {
+	local files=$1 pair name want
 	local -a pairs=()
 	[ -n "$files" ] || return 1
 	IFS=',' read -r -a pairs <<<"$files"
 	for pair in "${pairs[@]}"; do
 		name=${pair%%=*}
 		want=${pair#*=}
+		[ "$name" != "$pair" ] || return 1
 		[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
 		[[ $want =~ ^[0-9a-f]{64}$ ]] || return 1
+	done
+	return 0
+}
+
+state_files_ok() {
+	local files=$1 pair name want got
+	local -a pairs=()
+	state_files_field_ok "$files" || return 1
+	IFS=',' read -r -a pairs <<<"$files"
+	for pair in "${pairs[@]}"; do
+		name=${pair%%=*}
+		want=${pair#*=}
 		[ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ] || return 1
 		got=$(sha_of "$TARGET/$name") || return 1
 		[ "$got" = "$want" ] || return 1
@@ -459,6 +619,19 @@ inspect_archive() {
 	fi
 }
 
+# Binaries sit at the archive top level or under bin/; match by basename.
+archive_member() {
+	local top=$1 name=$2 candidate
+	local -a matches=()
+	for candidate in "$top/$name" "$top/bin/$name"; do
+		if [ -f "$candidate" ] && [ ! -L "$candidate" ]; then
+			matches+=("$candidate")
+		fi
+	done
+	[ "${#matches[@]}" -eq 1 ] || return 1
+	printf '%s' "${matches[0]}"
+}
+
 install_tool() {
 	local tool=$1
 	local repo=${M_REPO[$tool]}
@@ -466,15 +639,16 @@ install_tool() {
 	local prefix=${M_PREFIX[$tool]}
 	local mode=${M_MODE[$tool]}
 	local shell_cmd=${M_SHELL[$tool]}
-	local members=${M_MEMBERS[$tool]}
 	local archive=${prefix}_${version}_linux_${ARCH}.tar.gz
 	local top=${archive%.tar.gz}
 	local work=$tmp_root/$tool
 	local archive_path sums_path digest pin staged name match src_hash tgt_hash got
 	local stage_prefix=
 	local installer_status=0
-	local -a expected=() member_list=()
+	local -a expected=() staged_files=() sorted=()
 	local -A counted=()
+
+	set_members "$tool"
 
 	if [ "$force" != 1 ] && state_current "$tool" "$version"; then
 		say "suite: $tool $version up-to-date ($TARGET)"
@@ -560,25 +734,42 @@ install_tool() {
 		return 3
 	fi
 
-	if [ -n "$members" ]; then
-		IFS=',' read -r -a member_list <<<"$members"
-	fi
-
 	if [ "$mode" = bin-dir ]; then
 		local -a args=(--bin-dir "$TARGET")
-		if [ "${#member_list[@]}" -gt 0 ]; then
-			args+=("${member_list[@]}")
+		if [ "${#MEMBER_LIST[@]}" -gt 0 ]; then
+			args+=("${MEMBER_LIST[@]}")
 		fi
 		(cd "$top_path" && "$shell_cmd" ./install.sh "${args[@]}") || installer_status=$?
 		if [ "$installer_status" -ne 0 ]; then
 			err_tool 1 "$tool" install "installer exited $installer_status"
 			return 1
 		fi
-		if [ "${#member_list[@]}" -gt 0 ]; then
-			expected=("${member_list[@]}")
+		# The mandatory core is verified unless the manifest lists it as a
+		# selectable member (assetlist); selected members are always verified.
+		if members_include_core "$tool"; then
+			expected=("${MEMBER_LIST[@]}")
 		else
-			expected=("$tool")
+			expected=("$tool" "${MEMBER_LIST[@]}")
 		fi
+		[ "${#expected[@]}" -gt 0 ] || expected=("$tool")
+
+		for name in "${expected[@]}"; do
+			match=$(archive_member "$top_path" "$name") || {
+				err_tool 1 "$tool" verify "archive does not have exactly one regular member named $name"
+				return 1
+			}
+			src_hash=$(sha_of "$match")
+			if ! { [ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ]; }; then
+				err_tool 1 "$tool" verify "missing executable $name in $TARGET"
+				return 1
+			fi
+			tgt_hash=$(sha_of "$TARGET/$name")
+			[ "$tgt_hash" = "$src_hash" ] || {
+				err_tool 1 "$tool" verify "$name does not match the archive member"
+				return 1
+			}
+			counted[$name]=$tgt_hash
+		done
 	else
 		stage_prefix=$work/stage
 		mkdir -p -- "$stage_prefix" || {
@@ -594,28 +785,31 @@ install_tool() {
 			err_tool 1 "$tool" verify "installer produced no staged bin directory"
 			return 1
 		}
-		expected=("$tool")
-		for name in "${member_list[@]}"; do
-			expected+=("$name")
-		done
-	fi
 
-	local -a sorted=()
-	mapfile -t sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort -u)
-	for name in "${sorted[@]}"; do
-		match=$(find "$top_path" -type f -name "$name" -print 2>/dev/null | head -n 2)
-		if ! { [ -n "$match" ] && [ "$(printf '%s\n' "$match" | wc -l)" -eq 1 ]; }; then
-			err_tool 1 "$tool" verify "archive does not have exactly one regular member named $name"
-			return 1
-		fi
-		src_hash=$(sha_of "$match")
-
-		if [ "$mode" = stage-prefix ]; then
-			staged=$stage_prefix/bin/$name
-			if ! { [ -f "$staged" ] && [ ! -L "$staged" ] && [ -x "$staged" ]; }; then
-				err_tool 1 "$tool" verify "installer did not stage an executable $name"
-				return 1
+		# Copy every regular executable the installer staged, not just the
+		# manifest members. scanparse's --prefix installer also produces its
+		# starter extension commands; knowledgebase can produce stats.
+		for staged in "$stage_prefix/bin"/*; do
+			[ -e "$staged" ] || continue
+			if [ -f "$staged" ] && [ ! -L "$staged" ] && [ -x "$staged" ]; then
+				staged_files+=("$staged")
 			fi
+		done
+		for staged in "${staged_files[@]}"; do
+			name=${staged##*/}
+			[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+				err_tool 1 "$tool" verify "staged an unsafe executable name: $name"
+				return 1
+			}
+			if [ "$tool" = knowledgebase ] && [ "$kb_stats" != 1 ] && [ "$name" = knowledgebase-stats ]; then
+				# Leave a pre-existing stats file untouched and unrecorded.
+				continue
+			fi
+			match=$(archive_member "$top_path" "$name") || {
+				err_tool 1 "$tool" verify "archive does not have exactly one regular member named $name"
+				return 1
+			}
+			src_hash=$(sha_of "$match")
 			got=$(sha_of "$staged")
 			[ "$got" = "$src_hash" ] || {
 				err_tool 1 "$tool" verify "staged $name does not match the archive member"
@@ -625,27 +819,29 @@ install_tool() {
 				err_tool 1 "$tool" install "could not install $name"
 				return 1
 			}
-		fi
-
-		if ! { [ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ]; }; then
-			err_tool 1 "$tool" verify "missing executable $name in $TARGET"
-			return 1
-		fi
-		tgt_hash=$(sha_of "$TARGET/$name")
-		[ "$tgt_hash" = "$src_hash" ] || {
-			err_tool 1 "$tool" verify "$name does not match the archive member"
+			if ! { [ -f "$TARGET/$name" ] && [ ! -L "$TARGET/$name" ] && [ -x "$TARGET/$name" ]; }; then
+				err_tool 1 "$tool" verify "missing executable $name in $TARGET"
+				return 1
+			fi
+			tgt_hash=$(sha_of "$TARGET/$name")
+			[ "$tgt_hash" = "$src_hash" ] || {
+				err_tool 1 "$tool" verify "$name does not match the archive member"
+				return 1
+			}
+			counted[$name]=$tgt_hash
+		done
+		[ -n "${counted[$tool]+x}" ] || {
+			err_tool 1 "$tool" verify "installer did not stage the core executable $tool"
 			return 1
 		}
-		counted[$name]=$tgt_hash
-	done
+	fi
 
+	[ "${#counted[@]}" -gt 0 ] || {
+		err_tool 1 "$tool" verify "no verified executables were installed"
+		return 1
+	}
+	mapfile -t sorted < <(printf '%s\n' "${!counted[@]}" | LC_ALL=C sort)
 	local files='' joined=''
-	for name in "${sorted[@]}"; do
-		[ -n "${counted[$name]+x}" ] || {
-			err_tool 1 "$tool" verify "missing verified file $name"
-			return 1
-		}
-	done
 	for name in "${sorted[@]}"; do
 		if [ -n "$joined" ]; then
 			joined+=,
@@ -691,13 +887,13 @@ list_tools() {
 }
 
 print_dry_run() {
-	local tool repo version prefix archive source invocation mode members
+	local tool repo version prefix archive source invocation mode
 	for tool in "${SELECTED[@]}"; do
+		set_members "$tool"
 		repo=${M_REPO[$tool]}
 		version=${VERSIONS[${M_KEY[$tool]}]}
 		prefix=${M_PREFIX[$tool]}
 		mode=${M_MODE[$tool]}
-		members=${M_MEMBERS[$tool]}
 		archive=${prefix}_${version}_linux_${ARCH}.tar.gz
 		if [ -n "$from_dir" ]; then
 			source=$from_dir/$archive
@@ -711,20 +907,196 @@ print_dry_run() {
 		fi
 		if [ "$mode" = bin-dir ]; then
 			invocation="${M_SHELL[$tool]} ./install.sh --bin-dir $TARGET"
-			[ -n "$members" ] && invocation+=" $(printf '%s' "$members" | tr ',' ' ')"
+			if [ "${#MEMBER_LIST[@]}" -gt 0 ]; then
+				invocation+=" ${MEMBER_LIST[*]}"
+			fi
 		else
 			invocation="${M_SHELL[$tool]} ./install.sh --prefix <private-temp>/bin"
+			if [ "$tool" = knowledgebase ] && [ "$kb_stats" != 1 ]; then
+				invocation+=" (knowledgebase-stats not copied)"
+			fi
 		fi
 		printf 'suite: dry-run %s %s %s from %s -> %s [%s]\n' "$tool" "$version" "$archive" "$source" "$TARGET" "$invocation"
 	done
+}
+
+doctor_problem() {
+	local what=$1
+	shift
+	printf 'FAIL: %s: %s\n' "$what" "$*" >&2
+	DOCTOR_PROBLEMS=$((DOCTOR_PROBLEMS + 1))
+}
+
+doctor_state() {
+	local line tool version sha suite files
+	local -A seen=()
+	local rows=0 bad=0
+	if [ ! -e "$STATE_FILE" ]; then
+		say "ok state: absent (nothing installed)"
+		return 0
+	fi
+	if [ -L "$STATE_FILE" ]; then
+		doctor_problem state "state file is a symlink: $STATE_FILE"
+		return 0
+	fi
+	if [ ! -f "$STATE_FILE" ]; then
+		doctor_problem state "state path is not a regular file: $STATE_FILE"
+		return 0
+	fi
+	if ! IFS= read -r line <"$STATE_FILE" || [ "$line" != "$state_header" ]; then
+		doctor_problem state "state file has an unreadable or unknown header"
+		return 0
+	fi
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ -n "$line" ] || continue
+		rows=$((rows + 1))
+		if [ "$(count_tabs "$line")" -ne 4 ]; then
+			doctor_problem state "row $((rows + 1)) does not have five columns"
+			bad=1
+			continue
+		fi
+		split_tsv "$line"
+		if [ "${#TSV[@]}" -ne 5 ]; then
+			doctor_problem state "row $((rows + 1)) does not have five columns"
+			bad=1
+			continue
+		fi
+		tool=${TSV[0]} version=${TSV[1]} sha=${TSV[2]} suite=${TSV[3]} files=${TSV[4]}
+		[[ $tool =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+			doctor_problem state "row $((rows + 1)) has an invalid tool name"
+			bad=1
+			continue
+		}
+		[ -n "${M_PUBLIC[$tool]+x}" ] || {
+			doctor_problem state "row for unknown tool: $tool"
+			bad=1
+			continue
+		}
+		if [ -n "${seen[$tool]+x}" ]; then
+			doctor_problem state "duplicate row for $tool"
+			bad=1
+			continue
+		fi
+		seen[$tool]=1
+		[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
+			doctor_problem state "$tool: invalid installed version"
+			bad=1
+		}
+		[[ $sha =~ ^[0-9a-f]{64}$ ]] || {
+			doctor_problem state "$tool: invalid archive checksum"
+			bad=1
+		}
+		[[ $suite =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
+			doctor_problem state "$tool: invalid suite version"
+			bad=1
+		}
+		state_files_field_ok "$files" || {
+			doctor_problem state "$tool: invalid files field"
+			bad=1
+		}
+	done < <(tail -n +2 "$STATE_FILE")
+	if [ "$bad" = 0 ]; then
+		say "ok state: $rows row(s)"
+	fi
+}
+
+doctor() {
+	local tool name line files pins=0 parent
+	DOCTOR_PROBLEMS=0
+	say "suite: doctor (suite ${VERSIONS[SUITE_VERSION]})"
+	say "ok platform: $(uname -s)/$ARCH"
+
+	for name in bash curl tar sha256sum mktemp install mkdir rm awk sed grep uname; do
+		if command -v "$name" >/dev/null 2>&1; then
+			say "ok command: $name"
+		else
+			doctor_problem command "missing required command: $name"
+		fi
+	done
+
+	say "ok manifest: ${#TOOLS[@]} tool(s), ${#VERSIONS[@]} version key(s)"
+	for tool in "${TOOLS[@]}"; do
+		if [ -n "${M_SHA_AMD64[$tool]}" ] || [ -n "${M_SHA_ARM64[$tool]}" ]; then
+			pins=$((pins + 1))
+		fi
+	done
+	say "ok checksum pins: $pins tool(s) with a pinned archive digest"
+
+	doctor_state
+
+	if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+		load_state
+		if [ "${#STATE_ORDER[@]}" -gt 0 ]; then
+			for tool in "${STATE_ORDER[@]}"; do
+				split_tsv "${STATE_LINE[$tool]}"
+				files=${TSV[4]}
+				if state_files_ok "$files"; then
+					say "ok files: $tool"
+				else
+					doctor_problem files "$tool: installed file missing, not executable or hash differs"
+				fi
+			done
+		fi
+	fi
+
+	if [ -d "$TARGET" ]; then
+		parent=$TARGET
+	else
+		parent=$TARGET
+		while [ ! -e "$parent" ]; do
+			parent=$(dirname "$parent")
+		done
+	fi
+	if [ -w "$parent" ]; then
+		say "ok bin-dir: $TARGET (writable)"
+	else
+		doctor_problem bin-dir "$TARGET is not writable"
+	fi
+
+	case ":$PATH:" in
+	*":$TARGET:"*) say "ok PATH: $TARGET is on PATH" ;;
+	*) say "warn PATH: $TARGET is not on PATH (add it yourself; suite never edits PATH)" ;;
+	esac
+
+	if [ "$EUID" -eq 0 ]; then
+		say "warn root: running suite as root is unsupported and unnecessary"
+	fi
+	say "warn trust: the archive install.sh runs as trusted release code; SHA256SUMS proves integrity and an unchanged artifact, not publisher identity"
+
+	if [ "$DOCTOR_PROBLEMS" -gt 0 ]; then
+		err_tool 1 - doctor "found $DOCTOR_PROBLEMS problem(s)"
+		exit 1
+	fi
+	say "suite: doctor: healthy"
+	exit 0
+}
+
+update_dry_run() {
+	local tool version
+	local -a plan=()
+	if [ "${#SELECTED[@]}" -eq 0 ]; then
+		return 0
+	fi
+	for tool in "${SELECTED[@]}"; do
+		version=${VERSIONS[${M_KEY[$tool]}]}
+		if [ "$force" = 1 ] || ! state_current "$tool" "$version"; then
+			plan+=("$tool")
+		else
+			say "suite: $tool $version up-to-date ($TARGET)"
+		fi
+	done
+	SELECTED=()
+	if [ "${#plan[@]}" -gt 0 ]; then
+		SELECTED=("${plan[@]}")
+		print_dry_run
+	fi
 }
 
 add_positional() {
 	local arg=$1
 	if [ -z "$cmd" ]; then
 		case $arg in
-		install | list) cmd=$arg ;;
-		update | doctor) die 2 - usage "command not available in this build: $arg" ;;
+		install | update | list | doctor) cmd=$arg ;;
 		*) die 2 - usage "unknown command: $arg" ;;
 		esac
 	else
@@ -749,7 +1121,15 @@ parse_args() {
 		--help | -h) show_help=1 ;;
 		--force) force=1 ;;
 		--dry-run) dry_run=1 ;;
-		--bin-dir | --prefix | --from | --base-url)
+		--knowledgebase-stats)
+			kb_stats=1
+			kb_stats_set=1
+			;;
+		--no-knowledgebase-stats)
+			kb_stats=0
+			kb_stats_set=1
+			;;
+		--bin-dir | --prefix | --from | --base-url | --plugins | --assetlist-binaries)
 			[ "$#" -ge 1 ] || die 2 - usage "missing value for $arg"
 			value=$1
 			shift
@@ -758,9 +1138,11 @@ parse_args() {
 			--prefix) prefix_dir=$value ;;
 			--from) from_dir=$value ;;
 			--base-url) base_url=$value ;;
+			--plugins) plugins=$value ;;
+			--assetlist-binaries) assetlist_binaries=$value ;;
 			esac
 			;;
-		--bin-dir=* | --prefix=* | --from=* | --base-url=*)
+		--bin-dir=* | --prefix=* | --from=* | --base-url=* | --plugins=* | --assetlist-binaries=*)
 			value=${arg#*=}
 			[ -n "$value" ] || die 2 - usage "missing value for ${arg%%=*}"
 			case ${arg%%=*} in
@@ -768,6 +1150,8 @@ parse_args() {
 			--prefix) prefix_dir=$value ;;
 			--from) from_dir=$value ;;
 			--base-url) base_url=$value ;;
+			--plugins) plugins=$value ;;
+			--assetlist-binaries) assetlist_binaries=$value ;;
 			esac
 			;;
 		-*) die 2 - usage "unknown option: $arg" ;;
@@ -817,29 +1201,66 @@ main() {
 		from_dir=$(abspath "$from_dir")
 	fi
 
+	# doctor reports a broken manifest or platform as an unhealthy check
+	# (exit 1), not as a usage error.
+	if [ "$cmd" = doctor ]; then
+		if ! (parse_versions && parse_manifest) >/dev/null 2>&1; then
+			printf 'FAIL: manifest: versions.env or manifest.tsv is invalid\n' >&2
+			printf 'suite: doctor: -: doctor: manifest validation failed\n' >&2
+			exit 1
+		fi
+		if ! (detect_platform) >/dev/null 2>&1; then
+			printf 'FAIL: platform: unsupported operating system or architecture\n' >&2
+			printf 'suite: doctor: -: doctor: platform check failed\n' >&2
+			exit 1
+		fi
+	fi
+
 	parse_versions
 	parse_manifest
 	detect_platform
 
-	if [ "$cmd" = list ]; then
-		[ "${#tool_names[@]}" -eq 0 ] || die 2 - usage "list takes no tool names"
+	if [ "$cmd" = list ] || [ "$cmd" = doctor ]; then
+		[ "${#tool_names[@]}" -eq 0 ] || die 2 - usage "$cmd takes no tool names"
+		if [ -n "$plugins" ] || [ -n "$assetlist_binaries" ] || [ "$kb_stats_set" = 1 ]; then
+			die 2 - usage "selection flags are not valid with $cmd"
+		fi
 		resolve_target 0
-		load_state
-		require_commands sha256sum awk sed
-		list_tools
-		exit 0
+		if [ "$cmd" = list ]; then
+			load_state
+			require_commands sha256sum awk sed
+			list_tools
+			exit 0
+		fi
+		doctor
 	fi
 
-	select_tools
-	resolve_target 1
-	if [ "$dry_run" = 1 ]; then
+	if [ "$cmd" = update ]; then
+		resolve_target 0
 		load_state
-		if [ -n "$from_dir" ]; then
-			[ -d "$from_dir" ] || die 1 - download "--from is not a directory: $from_dir"
-			[ -L "$from_dir" ] && die 3 - security "symlinked --from directory refused: $from_dir"
+		select_update_tools
+		validate_selections
+		if [ "$dry_run" = 1 ]; then
+			update_dry_run
+			exit 0
 		fi
-		print_dry_run
-		exit 0
+		if [ "${#SELECTED[@]}" -eq 0 ]; then
+			exit 0
+		fi
+		resolve_target 1
+	else
+		select_tools
+		validate_selections
+		resolve_target 1
+		if [ "$dry_run" = 1 ]; then
+			load_state
+			if [ -n "$from_dir" ]; then
+				[ -d "$from_dir" ] || die 1 - download "--from is not a directory: $from_dir"
+				[ -L "$from_dir" ] && die 3 - security "symlinked --from directory refused: $from_dir"
+			fi
+			print_dry_run
+			exit 0
+		fi
 	fi
 
 	require_install_commands
@@ -873,10 +1294,12 @@ main() {
 		fi
 	done
 
-	case ":$PATH:" in
-	*":$TARGET:"*) ;;
-	*) printf 'suite: note: %s is not on PATH\n' "$TARGET" >&2 ;;
-	esac
+	if [ "$cmd" = install ]; then
+		case ":$PATH:" in
+		*":$TARGET:"*) ;;
+		*) printf 'suite: note: %s is not on PATH\n' "$TARGET" >&2 ;;
+		esac
+	fi
 	exit "$first"
 }
 
