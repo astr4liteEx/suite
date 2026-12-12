@@ -114,8 +114,21 @@ The default root is `${PREFIX:-$HOME/.local}`, so the default bin directory is
   dependencies, checksum mismatch, unsafe archives, unsupported platforms,
   damaged state, and scanparse/knowledgebase specifics.
 
-Example workflows are added after the public tool releases; until then these
-pages and `./suite --help` are the command reference.
+## Workflows
+
+The [workflow index](docs/workflows.md) has invented, offline examples that
+link each tool's own documentation:
+
+- [First report and TUI](docs/workflows/first-report.md): create, validate and
+  render a small report, then open it in report-tui.
+- [Scan to assets to report](docs/workflows/scan-to-report.md): read an
+  invented nmap export into assetlist, assess it with assetcheck and write a
+  report finding.
+- [Knowledge and sources](docs/workflows/knowledge-sources.md): author a
+  knowledge type and entry, match a scanner record, and answer a query from a
+  source pack, match and fact.
+- [Writing checks and plugins](docs/workflows/write-checks-plugins.md): add a
+  prosecheck house-style rule and a small report filter plugin.
 
 ## Development
 

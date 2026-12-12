@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Invented report filter used by docs/workflows/write-checks-plugins.md.
+
+It adds one x-mark-example member to each finding record and passes every
+other record through. It reads and writes JSON Lines only; it never parses a
+report folder.
+"""
+
+import json
+import sys
+
+DESCRIPTION = {
+    "summary": "Mark finding records with an invented x-mark-example member",
+    "usage": "report mark-example < findings.jsonl",
+    "version": "0.1.0",
+    "input": "records",
+    "output": "records",
+    "roles": ["filter"],
+    "requires": {
+        "schema_versions": {"finding": {"min": 3, "max": 3}},
+        "format": {"min": 2, "max": 2},
+    },
+    "schemas": {"finding": {"x-mark-example": {"type": "string"}}},
+}
+
+USAGE = """report mark-example < findings.jsonl
+
+A filter example: it adds "x-mark-example": "invented" to each finding record
+and passes all other records through. It is trusted code and is not sandboxed.
+"""
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args == ["--describe"]:
+        print(json.dumps(DESCRIPTION, separators=(",", ":")))
+        return 0
+    if args in (["--help"], ["-h"]):
+        print(USAGE, end="")
+        return 0
+    if args and args[0].startswith("__complete"):
+        print(":0")
+        return 0
+
+    status = 0
+    for number, line in enumerate(sys.stdin, 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as error:
+            print(
+                f"report-mark-example: stdin:{number}: {error.msg}",
+                file=sys.stderr,
+            )
+            status = 1
+            continue
+        if isinstance(record, dict) and record.get("kind") == "finding":
+            record["x-mark-example"] = "invented"
+            print(json.dumps(record, separators=(",", ":")))
+        else:
+            sys.stdout.write(line)
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

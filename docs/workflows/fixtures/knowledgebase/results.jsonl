@@ -1,0 +1,1 @@
+{"kind":"nessus-result","schema_version":1,"scanner":"nessus","scan":{"file":"invented.nessus","name":"Invented weekly scan"},"host":{"fqdn":"app.example.test","ip":"192.0.2.10"},"port":443,"protocol":"tcp","svc_name":"www","severity":3,"plugin_id":11219,"plugin_name":"Invented reflected XSS","plugin_family":"General","elements":{}}
