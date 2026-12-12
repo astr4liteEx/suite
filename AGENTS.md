@@ -31,8 +31,16 @@ The repository was created by step 09.2 of the implementation plan.
   never download, install into a real user directory, scan or require a
   released tag. `--from` and `--dry-run` are the supported seams.
 - `install`, `update`, `list`, `doctor` and the per-tool selection flags are
-  implemented. The docs under `docs/` cover install, security and
-  troubleshooting; example workflows belong to 09.4.
+  implemented. The docs under `docs/` cover install, security,
+  troubleshooting and release; example workflows belong to 09.4.
+- The installed layout is `<bin>/suite` plus `<bin>/.suite/{versions.env,
+  manifest.tsv}`. A checkout or extracted archive keeps the data beside the
+  script; `suite` falls back to `.suite` when they are absent. `install.sh`
+  creates the installed form without `sudo`, network or `PATH` edits.
+- `scripts/release.sh` builds the reproducible `suite_<version>_linux_<arch>
+  .tar.gz` pair and `SHA256SUMS`; `tests/release.sh` builds twice, compares,
+  inspects the layout, installs into temporary directories and runs one
+  `--from` smoke. CI/release workflows stay dormant until a remote exists.
 - Record a change to the manifest fields, pins, default set, archive naming,
   install modes or write scope as a decision before implementing it.
 - Do not add a remote, push, publish, tag, release or image.

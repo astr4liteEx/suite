@@ -36,8 +36,17 @@ private tool needs its own token and download design.
 
 ## Install
 
-From a checkout, one command installs all nine public commands into
-`~/.local/bin`:
+From a checked-out or extracted suite archive, install the command and its
+pinned data, then install the tools. The archive installer writes the command
+to `<bin>/suite` and `versions.env`/`manifest.tsv` to `<bin>/.suite`:
+
+```sh
+sh install.sh --prefix "$HOME/.local"
+suite install
+```
+
+From a checkout, `./suite install` installs all nine public commands into
+`~/.local/bin` directly:
 
 ```sh
 ./suite install
@@ -106,8 +115,11 @@ The default root is `${PREFIX:-$HOME/.local}`, so the default bin directory is
 
 ## Documentation
 
-- [Install](docs/install.md): requirements, `--prefix`/`--bin-dir`, `--from`,
-  update, state, uninstall, `PATH` and no-sudo notes.
+- [Install](docs/install.md): requirements, `--prefix`/`--bin-dir`, the
+  installed layout, `--from`, update, state, uninstall, `PATH` and no-sudo
+  notes.
+- [Release](docs/release.md): suite tag and version, reproducible archives,
+  `SHA256SUMS`, install from an archive and the release checklist.
 - [Security](docs/security.md): HTTPS, mandatory checksums, optional pins,
   trusted installers, tar refusals, write scope and vulnerability reporting.
 - [Troubleshooting](docs/troubleshooting.md): exit codes and stages, missing
@@ -133,14 +145,22 @@ link each tool's own documentation:
 ## Development
 
 The repository check runs ShellCheck, the offline test suite (fake archives
-and a combined `SHA256SUMS`, never the network) and a docs-link check:
+and a combined `SHA256SUMS`, never the network), the release-path test and a
+docs-link check:
 
 ```sh
 scripts/check.sh
 ```
 
+Build the release archives with:
+
+```sh
+scripts/release.sh --output dist
+```
+
 The tests never download, install outside their temporary directories, scan,
-or require a released tag.
+or require a released tag. The CI and release workflows are dormant until the
+repository has a remote.
 
 ## License
 

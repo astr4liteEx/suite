@@ -11,13 +11,17 @@ fail() {
 
 echo "== required files"
 for file in LICENSE README.md AGENTS.md versions.env manifest.tsv suite \
-	tests/run.sh tests/e2e-release.sh scripts/check.sh scripts/check-workflows.py \
-	docs/workflows.md docs/workflows/first-report.md \
+	install.sh scripts/release.sh tests/run.sh tests/e2e-release.sh \
+	tests/release.sh scripts/check.sh scripts/check-workflows.py \
+	docs/release.md docs/workflows.md docs/workflows/first-report.md \
 	docs/workflows/scan-to-report.md docs/workflows/knowledge-sources.md \
-	docs/workflows/write-checks-plugins.md; do
+	docs/workflows/write-checks-plugins.md \
+	.github/workflows/ci.yml .github/workflows/release.yml; do
 	[ -s "$file" ] || fail "missing or empty $file"
 done
 [ -x suite ] || fail "suite is not executable"
+[ -x install.sh ] || fail "install.sh is not executable"
+[ -x scripts/release.sh ] || fail "scripts/release.sh is not executable"
 
 echo "== documentation links"
 PYTHONDONTWRITEBYTECODE=1 python3 -I - <<'PY'
@@ -54,7 +58,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I scripts/check-workflows.py
 
 if command -v shellcheck >/dev/null 2>&1; then
 	echo "== shellcheck"
-	shellcheck suite tests/run.sh tests/e2e-release.sh scripts/check.sh
+	shellcheck suite install.sh scripts/release.sh tests/run.sh \
+		tests/e2e-release.sh tests/release.sh scripts/check.sh
 else
 	echo "== shellcheck (not installed, skipped)"
 fi
@@ -64,5 +69,8 @@ bash tests/run.sh
 
 echo "== end-to-end release tests"
 bash tests/e2e-release.sh
+
+echo "== suite release path"
+bash tests/release.sh
 
 echo "all checks passed"

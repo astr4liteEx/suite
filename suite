@@ -9,6 +9,7 @@
 set -euo pipefail
 
 self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+data_dir=$self_dir
 versions_file=$self_dir/versions.env
 manifest_file=$self_dir/manifest.tsv
 default_base=https://github.com/astr4liteEx
@@ -126,8 +127,24 @@ split_tsv() {
 	unset "TSV[$((n - 1))]"
 }
 
+# A checkout and an extracted archive keep versions.env and manifest.tsv
+# beside the suite script. install.sh also supports a shared bin directory, so
+# it stores the pair in <bin>/.suite and the installed command looks there.
+resolve_data_dir() {
+	[ -z "${data_resolved:-}" ] || return 0
+	data_resolved=1
+	if [ ! -f "$self_dir/versions.env" ] && [ ! -f "$self_dir/manifest.tsv" ]; then
+		if [ -f "$self_dir/.suite/versions.env" ] || [ -f "$self_dir/.suite/manifest.tsv" ]; then
+			data_dir=$self_dir/.suite
+		fi
+	fi
+	versions_file=$data_dir/versions.env
+	manifest_file=$data_dir/manifest.tsv
+}
+
 parse_versions() {
 	local line key value lineno=0
+	resolve_data_dir
 	[ -f "$versions_file" ] || die 2 - manifest "missing versions.env"
 	while IFS= read -r line || [ -n "$line" ]; do
 		lineno=$((lineno + 1))
