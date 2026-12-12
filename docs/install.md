@@ -16,18 +16,43 @@ source, clones a repository or edits `PATH`.
 - `jq` is optional and only needed by the `knowledgebase-stats` extension at
   runtime; it is not a suite dependency.
 
+## Install the suite command
+
+A suite release archive contains the command and its pins. Install it into a
+prefix or an exact bin directory:
+
+```sh
+tar -xzf suite_0.1.0_linux_amd64.tar.gz
+sh suite_0.1.0_linux_amd64/install.sh --prefix "$HOME/.local"
+```
+
+`--prefix DIR` writes `<DIR>/bin/suite`; `--bin-dir DIR` writes `<DIR>/suite`.
+The pinned `versions.env` and `manifest.tsv` go to `<bin>/.suite/` beside the
+command, so the installed command needs no checkout. The layout is:
+
+```text
+<bin>/suite
+<bin>/.suite/versions.env
+<bin>/.suite/manifest.tsv
+<bin>/.suite-state.tsv        (created by suite install/update)
+```
+
+The installer is offline, never uses `sudo`, and never edits `PATH` or a shell
+profile. The archive also carries `README.md`, `LICENSE` and `docs/`.
+
 ## First install
 
-From a checkout of this repository, one command installs all nine tools into
+From a suite checkout, `./suite install` installs all nine tools into
 `${PREFIX:-$HOME/.local}/bin`:
 
 ```sh
 ./suite install
 ```
 
-`suite` reads `versions.env` and `manifest.tsv` from the checkout it runs from.
-It does not look up `latest` tags. To install a reviewed set, run the suite
-checkout or release that pins it.
+The checkout keeps `versions.env` and `manifest.tsv` beside the script. The
+installed command reads them from `<bin>/.suite`. Neither form looks up
+`latest` tags. To install a reviewed set, run the suite checkout or release
+that pins it.
 
 ## Choose a root or a directory
 

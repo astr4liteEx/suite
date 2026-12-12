@@ -1,0 +1,47 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Run repository check
+        run: bash scripts/check.sh
+      - name: Build reproducible archives
+        run: scripts/release.sh --output dist
+      - name: Write release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          {
+            printf 'suite %s\n\n' "$version"
+            printf 'Pinned tool versions:\n\n'
+            sed -n 's/^\([A-Z][A-Z0-9_]*\)_VERSION=\(.*\)$/- `\1`: `\2`/p' versions.env
+            printf '\nArtifacts:\n\n'
+            sed 's/^/- `/; s/$/`/' dist/SHA256SUMS
+            printf '\nInstall:\n\n'
+            printf '```sh\n'
+            printf 'tar -xzf suite_%s_linux_amd64.tar.gz\n' "$version"
+            printf 'sh suite_%s_linux_amd64/install.sh --prefix "$HOME/.local"\n' "$version"
+            printf 'suite install\n'
+            printf '```\n\n'
+            printf 'Checksums only; this release is not signed and ships no images.\n'
+          } >release-notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "suite $GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            dist/suite_*.tar.gz dist/SHA256SUMS
