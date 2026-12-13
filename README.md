@@ -4,7 +4,7 @@
 
 **One pinned front door for the suite's Linux releases**
 
-[![CI](https://img.shields.io/badge/CI-workflow%20defined-informational)](.github/workflows/ci.yml)
+[![CI](https://github.com/astr4liteEx/suite/actions/workflows/ci.yml/badge.svg)](https://github.com/astr4liteEx/suite/actions/workflows/ci.yml)
 ![Bash 4.2+](https://img.shields.io/badge/bash-4.2%2B-4EAA25?logo=gnu-bash&logoColor=white)
 ![Linux amd64/arm64](https://img.shields.io/badge/platform-linux%20amd64%20%7C%20arm64-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
@@ -15,9 +15,9 @@
 
 ## Overview
 
-`suite` is the proposed v0.1.0 front door for the public tools. It carries one pinned manifest and a small shell installer. A suite release pins one set of tool versions, fetches each released Linux archive, verifies it against the release `SHA256SUMS` and delegates to the archive's own `install.sh`.
+`suite` is the v0.1.0 front door for the public tools. It carries one pinned manifest and a small shell installer. A suite release pins one set of tool versions, fetches each released Linux archive, verifies it against the release `SHA256SUMS` and delegates to the archive's own `install.sh`.
 
-The repository has no remote and no published release. Install the command from a checkout or from an archive you build locally. The suite is not a second package format: it has no package database, cache service, telemetry or `latest` lookup.
+Install the command from the release archive, a checkout or an archive you build locally. The suite is not a second package format: it has no package database, cache service, telemetry or `latest` lookup.
 
 - **One pin per release.** One suite release names one version of each public tool; the manifest and `versions.env` are the only source of versions.
 - **Checksums first.** Every archive must match a release-level `SHA256SUMS` entry before extraction, and unsafe tar members are refused.
@@ -26,7 +26,14 @@ The repository has no remote and no published release. Install the command from 
 
 ## Install
 
-The proposed v0.1.0 command installs from a checkout or an extracted archive. This repository has no remote and no published release, so there is no published `suite` command to download.
+From the [v0.1.0 release](https://github.com/astr4liteEx/suite/releases/tag/v0.1.0): download `suite_0.1.0_linux_amd64.tar.gz` (or `suite_0.1.0_linux_arm64.tar.gz`) and `SHA256SUMS`, check the checksum, install the command, then install the nine tools:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+tar xzf suite_0.1.0_linux_amd64.tar.gz
+sh suite_0.1.0_linux_amd64/install.sh --prefix "$HOME/.local"
+suite install
+```
 
 From a checkout, the command and pins stay together:
 
@@ -94,7 +101,7 @@ State is per bin directory and never global. There is no cache or package databa
 
 ## Settings
 
-The pins are the settings. A full `versions.env` for the proposed v0.1.0 release:
+The pins are the settings. A full `versions.env` for the v0.1.0 release:
 
 ```sh
 # suite pins; numeric versions, no leading v

@@ -96,8 +96,7 @@ uninstall.
 8. Record the published checksums and tag in the handoff. Do not claim a
    release, remote or push that did not happen.
 
-The `.github/workflows/ci.yml` and `release.yml` files are ready but dormant:
-the repository has no remote yet. CI runs `scripts/check.sh` on push and pull
+CI runs `scripts/check.sh` on push and pull
 request; the release workflow runs only for a `v*` tag, builds the archives and
 creates a release with generated notes and the three assets. Neither workflow
 uses secrets, signing, images or a private repository.
