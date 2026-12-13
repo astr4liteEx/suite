@@ -1181,8 +1181,8 @@ parse_args() {
 	done
 }
 
+# shellcheck disable=SC2317,SC2329 # called from the EXIT/INT/TERM/HUP traps
 cleanup() {
-	# shellcheck disable=SC2317 # called from the EXIT/INT/TERM/HUP traps
 	if [ -n "${tmp_root:-}" ] && [ -d "$tmp_root" ]; then
 		rm -rf -- "$tmp_root"
 	fi
